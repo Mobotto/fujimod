@@ -2,7 +2,7 @@
 //! The caller supplies checked wiring, assets, and physical contact inputs.
 use fujimod_catalog_configuration::RunEngine;
 use crate::{
-    adc, blocks, boot, clocks, display, dram, encoder, face, flash, h264, i2c, imaging, keys,
+    adc, blocks, boot, clocks, codec, display, dram, encoder, face, flash, h264, i2c, imaging, keys,
     lens, power, resets, sd, serial, shutter, statistics, sync, timer, touch_xt20,
 };
 use fujimod_emulator::board::{
@@ -702,9 +702,21 @@ pub fn build(
     // shared with the live-view film that draws the same light.
     let scene_light =
         std::sync::Arc::new(std::sync::atomic::AtomicU32::new(statistics::LIGHT_UNIT));
-    // The lens port's current focus position, shared with the statistics
-    // engine's contrast-focus model.
+    // The lens port's current focus position and iris steps, shared with the
+    // statistics engine and PDAF correlation block.
     let lens_focus = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let lens_iris = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let peak_position = spec
+        .nodes
+        .iter()
+        .find_map(|n| match &n.model {
+            Model::Statistics {
+                contrast_focus: Some(cf),
+                ..
+            } => Some(cf.peak_position),
+            _ => None,
+        })
+        .unwrap_or(10);
     let exposure_reference = spec.nodes.iter().find_map(|n| match &n.model {
         Model::Statistics {
             scene: Some(_),
@@ -907,6 +919,10 @@ pub fn build(
                 fixed,
                 commands,
             } => {
+                if base == codec::BASE && size == codec::WINDOW {
+                    let (irq, ticks) = job.as_ref().map_or((137, 800_000), |j| (j.irq, j.ticks));
+                    devices.register(base, size, Box::new(codec::MovieCodec::new(base, irq, ticks)?))?
+                } else {
                 let frames = frames.map(|f| blocks::Frames {
                     start: f.start,
                     stopped: f.stopped,
@@ -931,6 +947,9 @@ pub fn build(
                 }
                 if base == blocks::MOVIE_OUTPUT_BASE {
                     model = model.with_movie_output(blocks::MOVIE_OUTPUT)?;
+                }
+                if base == blocks::PDAF_BASE || base == 0xfffe_0000 {
+                    model = model.with_pdaf(lens_focus.clone(), lens_iris.clone(), peak_position)?;
                 }
                 if let Some(work) = work {
                     let film = color.is_some();
@@ -1047,6 +1066,7 @@ pub fn build(
                     )?;
                 }
                 devices.register(base, model.window(), Box::new(model))?
+                }
             }
             Model::Statistics {
                 base,
@@ -1080,10 +1100,12 @@ pub fn build(
                             "A statistics exposure requires a declared imaging integration".into(),
                         );
                     }
-                    model = model.with_exposure(statistics::Exposure {
-                        value: integration_value.clone(),
-                        reference,
-                    })?;
+                    model = model
+                        .with_exposure(statistics::Exposure {
+                            value: integration_value.clone(),
+                            reference,
+                        })?
+                        .with_aperture(lens_iris.clone());
                 }
                 for (output, words) in buffers {
                     model = model.with_buffer(output, &words)?;
@@ -1367,7 +1389,8 @@ pub fn build(
                     pins.clone().ok_or("The lens follows the GPIO bank")?,
                     lines.clone(),
                 )?
-                .with_focus_position(lens_focus.clone());
+                .with_focus_position(lens_focus.clone())
+                .with_iris_steps(lens_iris.clone());
                 devices.register(port, serial::REGISTERS, Box::new(model))?
             }
             Model::Decompressor { base, irq } => devices.register(
@@ -1490,7 +1513,7 @@ pub fn build(
                         bytes_per_tick,
                     },
                 )?
-                .with_peripheral_ticks_per_byte(5000);
+                .with_peripheral_ticks_per_byte(500);
                 devices.register(dma, 0x1000, Box::new(engine))?;
                 id
             }

@@ -135,9 +135,20 @@ impl Decoder<'_> {
                     .iter_mut()
                     .zip(row.as_chunks::<4>().0)
                 {
-                    let keep = 255 - u32::from(src[3]);
+                    if *src == [0, 0, 0, 0] {
+                        continue;
+                    }
+                    let alpha = src[3];
+                    if alpha == 255 {
+                        out[0] = src[0];
+                        out[1] = src[1];
+                        out[2] = src[2];
+                        continue;
+                    }
+                    let keep = 255 - u32::from(alpha);
                     for n in 0..3 {
-                        let value = u32::from(src[n]) + (u32::from(out[n]) * keep + 127) / 255;
+                        let t = u32::from(out[n]) * keep + 128;
+                        let value = u32::from(src[n]) + ((t + (t >> 8)) >> 8);
                         out[n] = value.min(255) as u8;
                     }
                 }

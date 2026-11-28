@@ -281,6 +281,8 @@ pub struct LensPort {
     pins: SharedPins,
     lines: ExternalLines,
     focus_position: Arc<AtomicU32>,
+    iris_steps: Arc<AtomicU32>,
+    closing: std::sync::atomic::AtomicBool,
 }
 impl LensPort {
     pub fn new(
@@ -325,6 +327,8 @@ impl LensPort {
             pins,
             lines,
             focus_position: Arc::new(AtomicU32::new(0)),
+            iris_steps: Arc::new(AtomicU32::new(0)),
+            closing: std::sync::atomic::AtomicBool::new(false),
         })
     }
     /// Share the lens's current focus position with other devices (such as
@@ -332,6 +336,13 @@ impl LensPort {
     pub fn with_focus_position(mut self, focus_position: Arc<AtomicU32>) -> Self {
         focus_position.store(u32::from(self.line.focus), Ordering::Relaxed);
         self.focus_position = focus_position;
+        self
+    }
+    /// Share the lens's current iris steps closed from open with other devices
+    /// (such as imaging statistics and PDAF).
+    pub fn with_iris_steps(mut self, iris_steps: Arc<AtomicU32>) -> Self {
+        iris_steps.store(u32::from(self.line.iris_steps), Ordering::Relaxed);
+        self.iris_steps = iris_steps;
         self
     }
     fn set_ready(&mut self, cx: &mut Cx<'_>, high: bool) {
@@ -426,6 +437,7 @@ impl LensPort {
         }
         if link.transmitted.len() < 4 && link.received == 4 {
             link.closing = true;
+            self.closing.store(true, Ordering::Relaxed);
             return;
         }
         self.close(cx, link);
@@ -445,6 +457,7 @@ impl LensPort {
     }
     fn close(&mut self, cx: &mut Cx<'_>, link: &mut Link) {
         link.closing = false;
+        self.closing.store(false, Ordering::Relaxed);
         let Ok(bytes) = <[u8; 4]>::try_from(link.transmitted.as_slice()) else {
             cx.unmodeled();
             return;
@@ -487,6 +500,7 @@ impl LensPort {
                     {
                         let steps = ((body & 0x0fff) / IRIS_STEP) as u16;
                         self.line.iris_steps = steps;
+                        self.iris_steps.store(u32::from(steps), Ordering::Relaxed);
                         self.command_iris(steps);
                     }
                 }
@@ -565,7 +579,10 @@ impl Device for LensPort {
         let link = self.link.clone();
         let mut link = link.lock().unwrap();
         match offset {
-            ENABLE if value & 1 != 0 => link.reset(),
+            ENABLE if value & 1 != 0 => {
+                link.reset();
+                self.closing.store(false, Ordering::Relaxed);
+            }
             TRANSFER if value & 3 == 3 && link.closing => {
                 cx.fail("Lens transfer started before the previous frame's transmit store landed")
             }
@@ -602,6 +619,7 @@ impl Device for LensPort {
                         iris_total: self.line.iris_total,
                         ..Line::default()
                     };
+                    self.iris_steps.store(0, Ordering::Relaxed);
                     self.set_ready(cx, true);
                 }
                 _ => {}
@@ -631,7 +649,7 @@ impl Device for LensPort {
         }
     }
     fn next_deadline(&self, now: u64) -> Option<u64> {
-        let closing = self.link.lock().unwrap().closing;
+        let closing = self.closing.load(Ordering::Relaxed);
         [
             closing.then(|| now + 1),
             Some(self.line.poll_at),
@@ -660,10 +678,13 @@ impl Device for LensPort {
             serde_json::from_value(value["line"].clone()).map_err(|e| e.to_string())?;
         self.check(&link, &line)?;
         self.port.restore(&value["port"])?;
+        self.closing.store(link.closing, Ordering::Relaxed);
         *self.link.lock().map_err(|_| "Lens link poisoned")? = link;
         self.line = line;
         self.focus_position
             .store(u32::from(self.line.focus), Ordering::Relaxed);
+        self.iris_steps
+            .store(u32::from(self.line.iris_steps), Ordering::Relaxed);
         Ok(())
     }
     /// The port is a child; the link shared with the PL330 source is restored
@@ -694,10 +715,13 @@ impl Device for LensPort {
         self.validate_checkpoint(saved)?;
         let (link, line): (Link, Line) = saved.decode(self.name())?;
         self.port.restore_checkpoint(&saved.children()[0])?;
+        self.closing.store(link.closing, Ordering::Relaxed);
         *self.link.lock().map_err(|_| "Lens link poisoned")? = link;
         self.line = line;
         self.focus_position
             .store(u32::from(self.line.focus), Ordering::Relaxed);
+        self.iris_steps
+            .store(u32::from(self.line.iris_steps), Ordering::Relaxed);
         Ok(())
     }
     fn fingerprint(&self) -> Result<Value, String> {

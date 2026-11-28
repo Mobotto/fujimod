@@ -272,10 +272,9 @@
           "id": "stock/control-input",
           "label": "Control input",
           "stage": "stock",
-          "result": "partial",
-          "passed": 27,
-          "total": 60,
-          "detail": "27 of 60"
+          "result": "stale",
+          "passed": 0,
+          "total": 1
         },
         {
           "id": "stock/control-layout",
@@ -297,10 +296,9 @@
           "id": "stock/focus",
           "label": "Focus",
           "stage": "stock",
-          "result": "partial",
-          "passed": 3,
-          "total": 4,
-          "detail": "3 of 4"
+          "result": "stale",
+          "passed": 0,
+          "total": 1
         },
         {
           "id": "stock/lens",
@@ -563,12 +561,12 @@
         {
           "id": "mod-target",
           "title": "Mod target generated from facts",
-          "result": "not-run"
+          "result": "pass"
         },
         {
           "id": "mod-build",
           "title": "Every shipped mod built",
-          "result": "not-run"
+          "result": "pass"
         },
         {
           "id": "walkthroughs",
@@ -578,7 +576,7 @@
         {
           "id": "sd-boot-v1-fujimod-built",
           "title": "SD boot v1: FujiMod SD image built",
-          "result": "not-run"
+          "result": "pass"
         },
         {
           "id": "firmware-update-fujimod-built",
@@ -604,25 +602,25 @@
           "id": "mod-target",
           "label": "Mod target generated from facts",
           "stage": "mod-target",
-          "result": "not-run",
-          "passed": 0,
-          "total": 0
+          "result": "pass",
+          "passed": 1,
+          "total": 1
         },
         {
           "id": "mod-build",
           "label": "Every shipped mod built",
           "stage": "mod-build",
-          "result": "not-run",
-          "passed": 0,
-          "total": 0
+          "result": "pass",
+          "passed": 1,
+          "total": 1
         },
         {
           "id": "sd-boot-v1-fujimod-built",
           "label": "SD boot v1: FujiMod SD image built",
           "stage": "sd-boot-v1-fujimod-built",
-          "result": "not-run",
-          "passed": 0,
-          "total": 0
+          "result": "pass",
+          "passed": 1,
+          "total": 1
         },
         {
           "id": "firmware-update-fujimod-built",
@@ -769,6 +767,14 @@
           "total": 1
         },
         {
+          "id": "walkthroughs/grain-texture",
+          "label": "grain-texture",
+          "stage": "walkthroughs",
+          "result": "not-run",
+          "passed": 0,
+          "total": 1
+        },
+        {
           "id": "walkthroughs/color-chrome",
           "label": "color-chrome",
           "stage": "walkthroughs",
@@ -795,6 +801,14 @@
         {
           "id": "walkthroughs/film-borders",
           "label": "film-borders",
+          "stage": "walkthroughs",
+          "result": "not-run",
+          "passed": 0,
+          "total": 1
+        },
+        {
+          "id": "walkthroughs/effects-shuffle",
+          "label": "effects-shuffle",
           "stage": "walkthroughs",
           "result": "not-run",
           "passed": 0,
@@ -985,6 +999,14 @@
           "total": 1
         },
         {
+          "id": "walkthroughs/focus-peaking",
+          "label": "focus-peaking",
+          "stage": "walkthroughs",
+          "result": "not-run",
+          "passed": 0,
+          "total": 1
+        },
+        {
           "id": "walkthroughs/digital-focal-length",
           "label": "digital-focal-length",
           "stage": "walkthroughs",
@@ -1057,8 +1079,40 @@
           "total": 1
         },
         {
+          "id": "walkthroughs/iso-auto-min-shutter",
+          "label": "iso-auto-min-shutter",
+          "stage": "walkthroughs",
+          "result": "not-run",
+          "passed": 0,
+          "total": 1
+        },
+        {
           "id": "walkthroughs/custom-settings-bkt",
           "label": "custom-settings-bkt",
+          "stage": "walkthroughs",
+          "result": "not-run",
+          "passed": 0,
+          "total": 1
+        },
+        {
+          "id": "walkthroughs/ae-bkt-setting",
+          "label": "ae-bkt-setting",
+          "stage": "walkthroughs",
+          "result": "not-run",
+          "passed": 0,
+          "total": 1
+        },
+        {
+          "id": "walkthroughs/multiple-exposure-control",
+          "label": "multiple-exposure-control",
+          "stage": "walkthroughs",
+          "result": "not-run",
+          "passed": 0,
+          "total": 1
+        },
+        {
+          "id": "walkthroughs/interval-timer",
+          "label": "interval-timer",
           "stage": "walkthroughs",
           "result": "not-run",
           "passed": 0,
@@ -1132,7 +1186,7 @@
         {
           "id": "boot-rom-loads-sd-card-on-camera",
           "title": "Boot ROM: loads an SD card on a camera",
-          "result": "not-run"
+          "result": "pass"
         },
         {
           "id": "sd-boot-v1-stock-boots-on-camera",
@@ -1170,9 +1224,9 @@
           "id": "boot-rom-loads-sd-card-on-camera",
           "label": "Boot ROM: loads an SD card on a camera",
           "stage": "boot-rom-loads-sd-card-on-camera",
-          "result": "not-run",
-          "passed": 0,
-          "total": 0
+          "result": "pass",
+          "passed": 1,
+          "total": 1
         },
         {
           "id": "sd-boot-v1-stock-boots-on-camera",
@@ -1217,17 +1271,17 @@
     },
     "record-movie": {
       "result": "stale",
-      "passed": 0,
+      "passed": 2,
       "total": 2
     },
     "control-input": {
-      "result": "partial",
+      "result": "stale",
       "passed": 27,
       "total": 60
     },
     "focus": {
-      "result": "partial",
-      "passed": 3,
+      "result": "stale",
+      "passed": 4,
       "total": 4
     },
     "lens": {
@@ -1247,7 +1301,7 @@
     },
     "playback-movie": {
       "result": "stale",
-      "passed": 0,
+      "passed": 4,
       "total": 4
     },
     "develop-raw": {
@@ -1282,10 +1336,12 @@
     "multipass-curves": "not-run",
     "film-editor": "not-run",
     "film-grain": "not-run",
+    "grain-texture": "not-run",
     "color-chrome": "not-run",
     "halation": "not-run",
     "light-leaks": "not-run",
     "film-borders": "not-run",
+    "effects-shuffle": "not-run",
     "clarity": "not-run",
     "monochromatic-color": "not-run",
     "tone-curve": "not-run",
@@ -1309,6 +1365,7 @@
     "disposable": "not-run",
     "date-stamp": "not-run",
     "zone-focus": "not-run",
+    "focus-peaking": "not-run",
     "digital-focal-length": "not-run",
     "hud-layout": "not-run",
     "menu-order": "not-run",
@@ -1318,7 +1375,11 @@
     "sd-volume-name": "not-run",
     "date-folders": "not-run",
     "software-nd": "not-run",
+    "iso-auto-min-shutter": "not-run",
     "custom-settings-bkt": "not-run",
+    "ae-bkt-setting": "not-run",
+    "multiple-exposure-control": "not-run",
+    "interval-timer": "not-run",
     "sd-boot-v2-runtime": "not-run",
     "sd-boot-v2-stage1-internal-flash-install": "not-run",
     "ota-update": "not-run",

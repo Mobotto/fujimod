@@ -134,6 +134,7 @@ pub struct Engine {
     scene: Option<[u32; 3]>,
     picture: Option<Picture>,
     exposure: Option<Exposure>,
+    aperture: Option<std::sync::Arc<std::sync::atomic::AtomicU32>>,
     light: Option<SceneLight>,
     contrast_focus: Option<ContrastFocus>,
     buffers: Vec<Buffer>,
@@ -317,6 +318,7 @@ impl Engine {
             scene: None,
             picture: None,
             exposure: None,
+            aperture: None,
             light: None,
             contrast_focus: None,
             buffers: Vec::new(),
@@ -400,11 +402,25 @@ impl Engine {
                 .store(self.state.light, std::sync::atomic::Ordering::Relaxed);
         }
     }
+    /// The zone sums attenuate by the lens iris steps closed from wide open
+    /// (each step is 1/3 stop, so light scales by 2^(-steps / 3)).
+    pub fn with_aperture(
+        mut self,
+        iris_steps: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    ) -> Self {
+        self.aperture = Some(iris_steps);
+        self
+    }
     /// Scale of the declared scene light: the published integration value
-    /// (1 until one is published) times the published scene-light scale.
+    /// (1 until one is published) times the lens aperture transmission times
+    /// the published scene-light scale.
     fn scene_factor(&self) -> f64 {
         let exposure = self.exposure.as_ref().map_or(1., Exposure::factor);
-        exposure * f64::from(self.state.light) / f64::from(LIGHT_UNIT)
+        let aperture = self.aperture.as_ref().map_or(1., |steps| {
+            let s = steps.load(std::sync::atomic::Ordering::Relaxed);
+            2.0_f64.powf(-(f64::from(s) / 3.0))
+        });
+        exposure * aperture * f64::from(self.state.light) / f64::from(LIGHT_UNIT)
     }
     /// A declared buffer: the output word (+0x1b8..+0x1e4) and its contents.
     pub fn with_buffer(mut self, output: u64, words: &[u32]) -> Result<Self, String> {

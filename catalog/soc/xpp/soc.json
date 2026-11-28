@@ -1295,6 +1295,33 @@
                 { "offset": 0, "mask": 1 }
               ],
               "basis": "Unit at 0xfff7d000 of X-T20 2.11 section 6: the driver's stop 0x156704c writes 0 to +0x00 and polls +0x00 through 0x1567064 until it reads 1, and 0x156707c follows it. The unit is stopped inside the section-6 worker whose state block is 0x1a5c444 (0x1566d6c from 0x16b2aa4 and 0x1566f54 from 0x16b2adc); moving the auto mode selector lever to AUTO stops it (strict graph board, 2026-11-04). Its name and what it computes are unknown. The words read back their last write and start at 0; +0x00 bit 0 is the only status bit seen waited for and is declared idle. No interrupt, DMA or data is modeled."
+            },
+            {
+              "base": 4294836224,
+              "size": 4096,
+              "idle_bits": [
+                { "offset": 0, "mask": 65536 }
+              ],
+              "job": {
+                "start": { "offset": 0, "mask": 1 },
+                "irq_route": 145,
+                "ticks": 144000
+              },
+              "basis": "Unit at 0xfffe0000 of X-T2 4.41 (0x015c1a34, 0x015c2134, 0x015c2198, 0x015c21e4) and X-T20 2.11 (0x01566c00): init writes +0x10..+0x18 and 0 to +0x00, start writes +0x1c, polls +0x00 bit 16 (0x10000) and sets bit 0, and stop polls +0x00 until bit 0 is clear. Resource 0x44 in table 0xefd560 routes to GIC 145 (ISR 0x015c18a8). Declared as a pulse job on +0x00 bit 0 with +0x00 bit 16 idle. No DMA or data is modeled."
+            },
+            {
+              "base": 4294377472,
+              "size": 4096,
+              "idle_bits": [
+                { "offset": 0, "mask": 1 }
+              ],
+              "job": {
+                "start": { "offset": 4, "mask": 1 },
+                "status": { "offset": 264, "mask": 1 },
+                "irq_route": 123,
+                "ticks": 144000
+              },
+              "basis": "Unit at 0xfff70000 of X-T2 4.41 (0x015ba264, 0x015ba348, 0x015ba62c..0x015bb858): 0x015ba62c writes 0 to +0x00 and polls +0x00 until bit 0 reads 1; 0x015bb368 starts by setting +0x04 bit 0; resource 0x33 in table 0xefd560 routes to GIC 123 (ISR 0x015ba348 clears +0x108 by writing 1). +0x00 bit 0 is declared idle. No DMA or data is modeled."
             }
           ],
           "imaging_statistics": {

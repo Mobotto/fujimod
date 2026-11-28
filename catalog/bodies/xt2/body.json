@@ -262,8 +262,57 @@
                 }
               ],
               "basis": "Borrowed discovery input from xt20-discovery, not measured on an X-T2: playback display engine at 0xfffd5000 (+0x000 bit 31 ready, bit 0 start, +0x060/+0x064 status/mirror, +0x068 final control, IRQ 143, 100000-tick completion)."
+            },
+            {
+              "base": 4294164480,
+              "size": 4096,
+              "idle_bits": [],
+              "basis": "X-T2 4.41 ISP LUT SRAM page at 0xfff3c000, read during movie recording start by 0x170b854..0x170b864 (0x1000 words from 0xfff3b200)."
+            },
+            {
+              "base": 4294168576,
+              "size": 4096,
+              "idle_bits": [],
+              "basis": "X-T2 4.41 ISP LUT SRAM page at 0xfff3d000, read during movie recording start by 0x170b854..0x170b864 (0x1000 words from 0xfff3b200)."
+            },
+            {
+              "base": 4294172672,
+              "size": 4096,
+              "idle_bits": [],
+              "basis": "X-T2 4.41 ISP LUT SRAM page at 0xfff3e000, read during movie recording start by 0x170b854..0x170b864 (0x1000 words from 0xfff3b200)."
+            },
+            {
+              "base": 4294291456,
+              "size": 4096,
+              "idle_bits": [],
+              "basis": "X-Processor Pro register block at 0xfff5b000, adjacent to the UniH264 front-end."
+            },
+            {
+              "base": 4294754304,
+              "size": 4096,
+              "idle_bits": [],
+              "job": {
+                "start": {
+                  "offset": 3072,
+                  "mask": 32768
+                },
+                "status": {
+                  "offset": 3112,
+                  "mask": 4096
+                },
+                "irq_route": 137,
+                "ticks": 800000
+              },
+              "basis": "X-T2 4.41 hardware H.264 movie codec at 0xfffcc000 (ISR 0x15ae53c on source 0x3e / GIC line 137, start +0xc00, status +0xc28/+0xc2c, ack +0xc30, ring windows +0x490..+0x49c, offset +0x4ac, bit count +0xd88/+0xd8c, geometry +0xe00/+0xe04)."
             }
-          ]
+          ],
+          "h264_encoder": {
+            "base": 4294295552,
+            "size": 4096,
+            "irq_route": 110,
+            "run_ticks": 800000,
+            "basis": "X-T2 4.41 UniH264 front-end at 0xfff5c000 (register table at 0x1a9d9f4, GIC line 110, 60 Hz frame budget 800000 ticks)."
+          }
         }
       }
     }

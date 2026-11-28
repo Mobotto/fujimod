@@ -164,6 +164,29 @@ impl Pl330 {
         if std::mem::replace(&mut self.executing[n], true) {
             return Ok(());
         }
+        if self.peripheral_ticks_per_byte != 0
+            && let Some(event) = self.threads[n].waiting
+        {
+            let start_bytes = self.threads[n].bytes;
+            let preview = self.run(cx, n, false);
+            if let Ok(RunOutcome::Ended(transfer) | RunOutcome::Blocked(transfer)) = preview
+                && transfer.peripheral
+                && transfer.bytes > start_bytes
+            {
+                let delta_bytes = transfer.bytes - start_bytes;
+                self.threads[n].waiting = None;
+                if self.inten >> event & 1 == 0 {
+                    self.events &= !(1 << event);
+                }
+                self.threads[n].pc = self.threads[n].pc.wrapping_add(2);
+                let at = cx.now()
+                    + delta_bytes.saturating_mul(self.peripheral_ticks_per_byte);
+                self.threads[n].due = Some(at);
+                cx.schedule(at, n as u64);
+                self.executing[n] = false;
+                return Ok(());
+            }
+        }
         let outcome = self.run(cx, n, true);
         self.executing[n] = false;
         if let RunOutcome::Ended(transfer) = outcome? {
@@ -340,7 +363,7 @@ impl Pl330 {
                         if apply && self.inten >> event & 1 == 0 {
                             self.events &= !(1 << event);
                         }
-                    } else if self.events >> event & 1 != 0 {
+                    } else if apply && self.events >> event & 1 != 0 {
                         if apply && self.inten >> event & 1 == 0 {
                             self.events &= !(1 << event);
                         }

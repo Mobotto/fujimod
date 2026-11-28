@@ -189,8 +189,11 @@ pub struct Output {
     words: BTreeMap<u64, u32>,
     scanout: Option<Scanout>,
     capture: Capture,
-    /// The last composed frame and its hash, keyed by the inputs `compose` read.
-    last: Option<(Vec<u8>, (u32, u32, Vec<u8>, u64), u64)>,
+    /// The 128-bit digest of the inputs `compose` last read, its composed hash,
+    /// and the sequence last delivered to scanout.
+    last: Option<((u64, u64), u64, u64)>,
+    /// Reusable buffer for hashing layer RAM without per-vsync heap allocations.
+    scratch: Vec<u8>,
     handshake_ticks: Option<u64>,
     handshake: Handshake,
 }
@@ -236,6 +239,7 @@ impl Output {
             handshake_ticks: None,
             handshake: Handshake::default(),
             last: None,
+            scratch: Vec::new(),
             capture: Capture {
                 next: scanout.map_or(0, |s| s.period),
                 ..Capture::default()
@@ -257,67 +261,99 @@ impl Output {
         fujimod_framebuffer_xpp::Decoder{words:&self.words}.compose(|a,n|cx.ram_bytes(a,n))
     }
     /// The registers and source bytes `compose` reads; equal inputs compose
-    /// the same frame. `None` when a layer cannot be read.
-    fn inputs(&self, cx: &mut Cx<'_>) -> Option<Vec<u8>> {
-        let mut key: Vec<u8> = self
-            .words
-            .iter()
-            .flat_map(|(offset, value)| offset.to_le_bytes().into_iter().chain(value.to_le_bytes()))
-            .collect();
+    /// Zero-allocation 128-bit digest of the registers and layer RAM `compose` reads,
+    /// avoiding multi-megabyte heap copies on every vsync. `None` when a layer cannot be read.
+    fn inputs_digest(&mut self, cx: &mut Cx<'_>) -> Option<(u64, u64)> {
+        const P1: u64 = 0x9e37_79b9_7f4a_7c15;
+        const P2: u64 = 0xbf58_476d_1ce4_e5b9;
+        let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut h2: u64 = 0x8422_2325_cbf2_9ce4;
+        let mix_u64 = |h1: &mut u64, h2: &mut u64, v: u64| {
+            *h1 = (*h1 ^ v).wrapping_mul(P1).rotate_left(27);
+            *h2 = (*h2 ^ v.rotate_left(31)).wrapping_mul(P2).rotate_left(33);
+        };
+        let mix_bytes = |h1: &mut u64, h2: &mut u64, bytes: &[u8]| {
+            mix_u64(h1, h2, bytes.len() as u64);
+            let mut chunks = bytes.chunks_exact(8);
+            for chunk in &mut chunks {
+                let v = u64::from_le_bytes(chunk.try_into().unwrap());
+                mix_u64(h1, h2, v);
+            }
+            let rem = chunks.remainder();
+            if !rem.is_empty() {
+                let mut tail = [0u8; 8];
+                tail[..rem.len()].copy_from_slice(rem);
+                mix_u64(h1, h2, u64::from_le_bytes(tail));
+            }
+        };
+        for (&offset, &value) in &self.words {
+            mix_u64(&mut h1, &mut h2, offset);
+            mix_u64(&mut h1, &mut h2, u64::from(value));
+        }
         if self.word(CONTROL) & VIDEO_ENABLE != 0 {
             let (w, h) = fujimod_framebuffer_xpp::Decoder::extent(self.word(VIDEO_SIZE))?;
             let buffer = u64::from(self.word(VIDEO_BUFFER));
-            key.extend(cx.ram_bytes(buffer, w as usize * h as usize * 2).ok()?);
+            let size = w as usize * h as usize * 2;
+            if self.scratch.len() < size {
+                self.scratch.resize(size, 0);
+            }
+            cx.ram_read(buffer, &mut self.scratch[..size]).ok()?;
+            mix_bytes(&mut h1, &mut h2, &self.scratch[..size]);
         }
-        for layer in (0..4u64).filter(|n| self.word(LAYER_ENABLE) & 1 << n != 0) {
+        let layer_enable = self.word(LAYER_ENABLE);
+        for layer in 0..4u64 {
+            if layer_enable & (1 << layer) == 0 {
+                continue;
+            }
             let (w, h) = fujimod_framebuffer_xpp::Decoder::extent(self.word(LAYER_SIZE + 4 * layer))?;
             let buffer = u64::from(self.word(LAYER_BUFFER + 4 * layer));
-            key.extend(cx.ram_bytes(buffer, w as usize * h as usize * 4).ok()?);
+            let size = w as usize * h as usize * 4;
+            if self.scratch.len() < size {
+                self.scratch.resize(size, 0);
+            }
+            cx.ram_read(buffer, &mut self.scratch[..size]).ok()?;
+            mix_bytes(&mut h1, &mut h2, &self.scratch[..size]);
         }
-        Some(key)
+        Some((h1, h2))
     }
     fn scan(&mut self, cx: &mut Cx<'_>, scanout: Scanout) {
-        let inputs = self.inputs(cx);
-        let cached = match (&inputs, &self.last) {
-            (Some(inputs), Some((key, frame, hash))) if inputs == key => {
-                Some((frame.clone(), *hash))
+        let inputs = self.inputs_digest(cx);
+        if let (Some(inputs), Some((key, hash, delivered_seq))) = (inputs, &self.last)
+            && inputs == *key
+            && self.capture.hash == Some(*hash)
+            && *delivered_seq == self.capture.sequence
+        {
+            return;
+        }
+        self.last = None;
+        let (width, height, rgba, source) = match self.compose(cx) {
+            Ok(Some(frame)) => frame,
+            Ok(None) => {
+                let _ = cx.output_status(
+                    scanout.output,
+                    json!({ "active": false, "tick": cx.now() }),
+                );
+                return;
             }
-            _ => None,
-        };
-        let ((width, height, rgba, source), hash) = if let Some(cached) = cached {
-            cached
-        } else {
-            self.last = None;
-            let frame = match self.compose(cx) {
-                Ok(Some(frame)) => frame,
-                Ok(None) => {
-                    let _ = cx.output_status(
-                        scanout.output,
-                        json!({ "active": false, "tick": cx.now() }),
-                    );
-                    return;
-                }
-                Err(()) => {
-                    cx.unmodeled();
-                    return;
-                }
-            };
-            // FNV-1a: a stable digest for the image-change sequence.
-            let hash = [frame.0, frame.1]
-                .iter()
-                .flat_map(|v| v.to_le_bytes())
-                .chain(frame.2.iter().copied())
-                .fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
-                    (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
-                });
-            if let Some(inputs) = inputs {
-                self.last = Some((inputs, frame.clone(), hash));
+            Err(()) => {
+                cx.unmodeled();
+                return;
             }
-            (frame, hash)
         };
+        // FNV-1a: a stable digest for the image-change sequence.
+        let hash = [width, height]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .chain(rgba.iter().copied())
+            .fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+                (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
+            });
         if self.capture.hash != Some(hash) {
             self.capture.sequence += 1;
             self.capture.hash = Some(hash);
+        }
+        if let Some(inputs) = inputs {
+            self.last = Some((inputs, hash, self.capture.sequence));
         }
         let sequence = self.capture.sequence;
         let decoder = fujimod_framebuffer_xpp::Decoder { words: &self.words };

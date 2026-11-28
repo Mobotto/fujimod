@@ -16,6 +16,14 @@ use std::{
     rc::Rc,
 };
 mod backend;
+pub mod coherence;
+mod coherent_cpu;
+#[cfg(test)]
+mod coherent_cpu_tests;
+mod translation_attributes;
+#[cfg(test)]
+mod translation_attributes_tests;
+pub use coherent_cpu::{CoherenceDomain, CoherenceOptions};
 #[cfg(test)]
 mod tests;
 
@@ -38,12 +46,20 @@ struct Execution {
     synced: Cell<i64>,
     settled_head: Cell<u64>,
     manual: Cell<Option<Span>>,
+    // The one Thumb instruction admitted at this address, and the address
+    // whose block was last retranslated to a single Thumb instruction.
+    thumb: Cell<Option<u64>>,
+    thumb_retry: Cell<Option<u64>>,
     active: Cell<bool>,
     at_block: Cell<bool>,
     at_instruction: Cell<bool>,
     stopped: Cell<bool>,
     irq: Cell<bool>,
     fiq: Cell<bool>,
+    // Stop before the first block entered across an EL3 boundary, and
+    // whether the current run started at EL3.
+    el3_transitions: Cell<bool>,
+    run_at_el3: Cell<bool>,
     restart: Cell<Option<u64>>,
     exit: Cell<Option<u32>>,
     // ARMv7-A abort reported by the engine, entered after the run.
@@ -55,11 +71,15 @@ struct Execution {
     next: Cell<usize>,
     devices: RefCell<BTreeMap<u64, (usize, HookId)>>,
     write_hook: Cell<Option<HookId>>,
+    coherence: RefCell<Option<coherent_cpu::Coherent>>,
+    coherent: Cell<bool>,
     wide_code_watch: Cell<bool>,
     stores: RefCell<Vec<(Access, u64, i32, i64)>>,
-    // ARMv7-A owner options (see `Core::set_owner_exclusives` and the
+    // ARMv7-A owner options (see `Cpu::set_armv7a_owner_exclusives` and the
     // following setters).
     exclusive_exits: Cell<bool>,
+    owner_mpidr: Cell<bool>,
+    board_mpidr: Cell<bool>,
     owner_interrupts: Cell<bool>,
     owner_aborts: Cell<bool>,
     // Newest entered instruction addresses, oldest first, while an owner
@@ -115,12 +135,16 @@ impl Core {
             synced: Cell::new(0),
             settled_head: Cell::new(0),
             manual: Cell::new(None),
+            thumb: Cell::new(None),
+            thumb_retry: Cell::new(None),
             active: Cell::new(false),
             at_block: Cell::new(false),
             at_instruction: Cell::new(false),
             stopped: Cell::new(false),
             irq: Cell::new(false),
             fiq: Cell::new(false),
+            el3_transitions: Cell::new(false),
+            run_at_el3: Cell::new(false),
             restart: Cell::new(None),
             exit: Cell::new(None),
             exception: Cell::new(None),
@@ -131,9 +155,13 @@ impl Core {
             next: Cell::new(1),
             devices: RefCell::new(BTreeMap::new()),
             write_hook: Cell::new(None),
+            coherence: RefCell::new(None),
+            coherent: Cell::new(false),
             wide_code_watch: Cell::new(false),
             stores: RefCell::new(vec![]),
             exclusive_exits: Cell::new(false),
+            owner_mpidr: Cell::new(false),
+            board_mpidr: Cell::new(false),
             owner_interrupts: Cell::new(false),
             owner_aborts: Cell::new(false),
             trace: RefCell::new(None),
@@ -146,6 +174,12 @@ impl Core {
             r.ring = (*e.ring.get()).as_mut_ptr();
             r.mask = 63;
             r.enabled = 1;
+            if a32 {
+                // A device access ends its block and every other stop raised
+                // from a callback takes effect at the next block entry, so
+                // only block entries test for requests.
+                e.cpu.set_entry_exits(true)?;
+            }
             e.cpu.translation_hooks(Some(TranslationHooks {
                 classify,
                 restart,
@@ -170,6 +204,14 @@ impl Core {
             })?;
             e.cpu.hook_watched(hook, true)?;
             e.write_hook.set(Some(hook));
+            // The translation filter above watches every page this
+            // processor translates, and the shared memory watches it in
+            // every alias and peer. Stores to other pages can then keep the
+            // engine's inline path: only watched pages hold translated code
+            // or a live exclusive reservation.
+            if std::env::var_os("FUJIMOD_A64_ALL_STORES").is_none() {
+                e.cpu.set_page_hooks(true)?;
+            }
             if a32 {
                 e.cpu.install_hook(Hook::Exception {
                     callback: exception,
@@ -197,12 +239,43 @@ impl Core {
         cell(e).set(on);
         Ok(())
     }
-    /// ARMv7-A owners that keep their own cluster-wide exclusive monitor:
-    /// LDREX/STREX (all widths) and CLREX also exit before entry, like the
-    /// framework instructions, so the owner performs them.
-    pub fn set_owner_exclusives(&self, on: bool) -> Result<(), String> {
+    pub(super) fn set_owner_exclusives(&self, on: bool) -> Result<(), String> {
+        if self.execution.exclusive_exits.get() == on {
+            return Ok(());
+        }
         self.owner_option(|e| &e.exclusive_exits, on)?;
         self.execution.cpu.invalidate_code(None)
+    }
+    /// ARMv7-A owners that give each processor its affinity (`mpidr`, the
+    /// value MRC p15,0,Rt,c0,c0,5 returns): the engine then reads MPIDR
+    /// itself instead of exiting before the instruction.
+    pub fn set_owner_mpidr(&self, mpidr: u32) -> Result<(), String> {
+        let actual = self.install_mpidr(mpidr)?;
+        if actual != u64::from(mpidr) {
+            return Err(format!("processor affinity did not take: {actual:#x}"));
+        }
+        Ok(())
+    }
+    fn install_mpidr(&self, mpidr: u32) -> Result<u64, String> {
+        self.owner_option(|e| &e.owner_mpidr, false)?;
+        let selector = arm::Coprocessor {
+            cp: 15,
+            wide: false,
+            secure: 0,
+            opc1: 0,
+            crn: 0,
+            crm: 0,
+            opc2: 5,
+        };
+        self.execution
+            .cpu
+            .coprocessor(selector, Some(u64::from(mpidr)))?;
+        let actual = self.execution.cpu.coprocessor(selector, None)?;
+        // Cortex-A7 hardwires some bits. Retain board emulation for a
+        // configured value the engine cannot represent.
+        self.execution.owner_mpidr.set(actual == u64::from(mpidr));
+        self.execution.cpu.invalidate_code(None)?;
+        Ok(actual)
     }
     /// ARMv7-A owners that enter IRQs at their own instruction boundaries:
     /// an asserted, unmasked IRQ stops the run before the next block instead
@@ -270,9 +343,13 @@ impl Execution {
         self.accounting().reset();
         self.synced.set(0);
         self.manual.set(None);
+        self.thumb.set(None);
         self.settled_head.set(self.accounting().counters().1);
     }
     fn tail(&self, pc: u64, entered: bool) -> u64 {
+        if let Some(address) = self.thumb.get() {
+            return u64::from(pc == address && !entered);
+        }
         self.accounting()
             .newest_since(self.settled_head.get())
             .or(self.manual.get())
@@ -292,6 +369,7 @@ impl Execution {
         self.synced.set(p.budget);
         self.settled_head.set(self.accounting().counters().1);
         self.manual.set(None);
+        self.thumb.set(None);
         Ok(())
     }
     /// Appends the entries one settlement counted: every span admitted since
@@ -337,6 +415,7 @@ impl Execution {
         if (complete && total != instructions)
             || (newest.len() as u64) < wanted
             || self.manual.get().is_some()
+            || self.thumb.get().is_some()
         {
             trace.lost = true;
             return;
@@ -375,7 +454,7 @@ impl Execution {
         self.memory.apply_watches()?;
         let framework = self.framework(word);
         let boundary = if self.a32 {
-            armv7a::block_boundary(word)
+            armv7a::block_boundary(word) && !(self.owner_mpidr.get() && armv7a::mpidr_read(word))
         } else {
             word & 0xfff00000 == 0xd5100000
                 || word & 0xfffff0df == 0xd50340df
@@ -387,6 +466,9 @@ impl Execution {
                 InstructionDisposition::Replace
             } else if address > u32::MAX as u64
                 || boundary
+                || (self.is_coherent()
+                    && (coherent_cpu::maintenance(word).is_some()
+                        || coherent_cpu::translation_change(word)))
                 || !self.index.borrow().stores.is_empty()
                 || !self.index.borrow().instructions.at(address).is_empty()
             {
@@ -400,7 +482,8 @@ impl Execution {
     }
     fn framework(&self, word: u32) -> bool {
         if self.a32 {
-            armv7a::framework_instruction(word)
+            (armv7a::framework_instruction(word)
+                && !(self.owner_mpidr.get() && armv7a::mpidr_read(word)))
                 || (self.exclusive_exits.get() && exclusive_instruction(word))
         } else {
             arm64::framework_instruction(word)
@@ -432,6 +515,10 @@ impl Execution {
             self.reset();
             return self.cpu.stop();
         }
+        if self.el3_transitions.get() && self.at_el3()? != self.run_at_el3.get() {
+            self.reset();
+            return self.cpu.stop();
+        }
         if self.deliver_interrupt()? {
             self.reset();
             return self.cpu.stop();
@@ -453,12 +540,27 @@ impl Execution {
             self.reset();
             return self.cpu.stop();
         }
-        // The translation filter and the 4-byte span ring cover ARM state only.
+        // The translation filter and the 4-byte span ring cover ARM state
+        // only. Thumb code runs one instruction per block: the block is
+        // retranslated to a single instruction, which is debited on entry and
+        // given back if it does not complete, as a high-address span is.
         if self.a32
             && b.thumb
                 .map_or_else(|| Ok::<_, String>(self.scalar(arm::CPSR)? & 0x20 != 0), Ok)?
         {
-            return Err("Thumb execution is unsupported by the counted ARMv7-A backend".into());
+            if self.thumb_retry.get() != Some(b.address) {
+                self.thumb_retry.set(Some(b.address));
+                self.reset();
+                return self.cpu.retry_block(1);
+            }
+            self.thumb_retry.set(None);
+            unsafe {
+                (*self.record.as_ptr()).enabled = 0;
+                (*self.record.as_ptr()).budget = (room - 1) as i64
+            };
+            self.synced.set(room as i64);
+            self.thumb.set(Some(b.address));
+            return Ok(());
         }
         if b.bytes == 0 || !b.bytes.is_multiple_of(4) {
             return Err("invalid A-profile block span".into());
@@ -515,6 +617,9 @@ impl Execution {
                 self.cpu.stop()?;
             }
         }
+        if self.is_coherent() && self.exit.get().is_none() && !intercepted {
+            self.coherent_instruction(address)?;
+        }
         if traced
             && self.exit.get().is_none()
             && let Some(trace) = self.trace.borrow_mut().as_mut()
@@ -524,6 +629,9 @@ impl Execution {
         self.at_instruction.set(false);
         self.reset();
         Ok(())
+    }
+    fn at_el3(&self) -> Result<bool, String> {
+        Ok((self.scalar(Register::Pstate)? >> 2) & 3 == 3)
     }
     fn deliver_interrupt(&self) -> Result<bool, String> {
         if self.a32 {
@@ -592,13 +700,19 @@ impl CodeOwner for Execution {
                 false,
             )?;
             self.wide_code_watch.set(true);
+            if std::env::var_os("FUJIMOD_EXECUTION_COUNTERS").is_some() {
+                eprintln!(
+                    "FUJIMOD execution counters: CPU{} observes every store from now on: code at {address:#x} is beyond the store watch bitmap",
+                    self.id.get()
+                );
+            }
             Ok(())
         } else {
             self.cpu.watch_stores(address, bytes)
         }
     }
-    fn invalidate_code_page(&self, _address: u64) -> Result<(), String> {
-        self.cpu.invalidate_code(None)
+    fn invalidate_backing_page(&self, backing_page: usize) -> Result<(), String> {
+        self.cpu.invalidate_backing(backing_page, 4096)
     }
     fn prepare_code_write(&self) -> Result<(), String> {
         if self.active.get() && !self.at_instruction.get() {
@@ -672,9 +786,49 @@ unsafe fn exception(exception: arm::Exception, data: *mut c_void) {
     })
 }
 unsafe fn device(_: Access, _: u64, _: i32, _: i64, _: *mut c_void) {}
+/// Host-only diagnostic: with `FUJIMOD_ACCESS_HISTOGRAM` set, count the
+/// stores that reach an A-profile processor's code-write hook by processor
+/// and 4 KiB page, and print the most frequent pages on request.
+pub mod store_histogram {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    thread_local! {
+        static COUNTS: RefCell<Option<HashMap<(usize, u64), u64>>> = RefCell::new(
+            std::env::var_os("FUJIMOD_ACCESS_HISTOGRAM").map(|_| HashMap::new()),
+        );
+    }
+    #[inline]
+    pub(super) fn count(core: usize, address: u64) {
+        COUNTS.with(|counts| {
+            if let Some(counts) = counts.borrow_mut().as_mut() {
+                *counts.entry((core, address >> 12)).or_default() += 1;
+            }
+        });
+    }
+    pub fn report() {
+        COUNTS.with(|counts| {
+            if let Some(counts) = counts.borrow_mut().as_mut() {
+                let total: u64 = counts.values().sum();
+                let pages = counts.len();
+                let mut rows: Vec<_> = counts.drain().collect();
+                rows.sort_by_key(|&(key, n)| (std::cmp::Reverse(n), key));
+                eprintln!(
+                    "FUJIMOD store histogram: {total} hooked A-profile stores on {pages} pages"
+                );
+                for ((core, page), n) in rows.into_iter().take(16) {
+                    eprintln!(
+                        "FUJIMOD store histogram: CPU{core} page {:#x} count={n}",
+                        page << 12
+                    );
+                }
+            }
+        });
+    }
+}
 unsafe fn written(access: Access, address: u64, size: i32, value: i64, data: *mut c_void) {
     let e = unsafe { &*data.cast::<Execution>() };
     e.guarded(|| {
+        store_histogram::count(e.id.get(), address);
         if e.memory.guest_store(e.id.get(), address, size as usize)? {
             e.cpu.request_restart()?;
         }

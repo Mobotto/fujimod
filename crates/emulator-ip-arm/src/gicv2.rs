@@ -1,4 +1,19 @@
 //! Bounded GICv2 register model. No CPU registers, program text or RTOS state.
+/// Pending and active banks are usually sparse. Probe a chunk at a time
+/// before inspecting individual interrupt lines.
+fn asserted_lines(flags: &[bool]) -> impl Iterator<Item = usize> + '_ {
+    flags
+        .chunks(32)
+        .enumerate()
+        .filter(|(_, chunk)| chunk.contains(&true))
+        .flat_map(|(group, chunk)| {
+            chunk
+                .iter()
+                .enumerate()
+                .filter_map(move |(index, &set)| set.then_some(group * 32 + index))
+        })
+}
+
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Gic {
@@ -98,18 +113,19 @@ impl Gic {
     pub fn set_line(&mut self, line: usize, high: bool) {
         if line >= 32 && line < self.lines {
             let edge = self.config[line / 16] & (2 << (line % 16 * 2)) != 0;
-            if !edge || high && !self.levels[line] {
-                self.pending[0][line] = high;
-            }
+            let update_pending = !edge || high && !self.levels[line];
             self.levels[line] = high;
+            if update_pending && self.pending[0][line] != high {
+                self.pending[0][line] = high;
+                self.refresh();
+            }
         }
-        self.refresh();
     }
     pub fn pulse(&mut self, line: usize) {
-        if line < self.lines && line >= 32 {
+        if line < self.lines && line >= 32 && !self.pending[0][line] {
             self.pending[0][line] = true;
+            self.refresh();
         }
-        self.refresh();
     }
     pub fn next_irq(&self, core: usize) -> Option<usize> {
         self.eligible[core]
@@ -134,16 +150,16 @@ impl Gic {
             return None;
         }
         let group_mask = (0xffu16 << (self.binary_point[core] + 1)) & 0xff;
-        let running = (0..self.lines)
-            .filter(|&line| self.active[core][line])
+        let running = asserted_lines(&self.active[core])
             .map(|line| self.priority[Self::bank(core, line)][line] as u16 & group_mask)
             .min()
             .unwrap_or(256);
-        (0..self.lines)
+        asserted_lines(&self.pending[core][..32])
+            .chain(asserted_lines(&self.pending[0][32..]).map(|line| line + 32))
+            .chain(pulse)
             .filter(|&line| {
                 let bank = Self::bank(core, line);
                 self.enabled[bank][line]
-                    && (self.pending[bank][line] || pulse == Some(line))
                     && if line < 32 {
                         !self.active[core][line]
                     } else {
@@ -382,11 +398,24 @@ impl fujimod_emulator_devices::gic::InterruptController for Gic {
         }
         Ok((self.next_irq(core).is_some(), false))
     }
+    fn eligible(&self, core: usize) -> Result<Option<usize>, String> {
+        if core >= self.cores {
+            return Err("GICv2 output targets absent processor".into());
+        }
+        Ok(self.next_irq(core))
+    }
     fn set_spi(&mut self, id: usize, high: bool) -> Result<(), String> {
         if !(32..self.lines).contains(&id) {
             return Err("GICv2 SPI outside configured lines".into());
         }
         self.set_line(id, high);
+        Ok(())
+    }
+    fn pulse_spi(&mut self, id: usize) -> Result<(), String> {
+        if !(32..self.lines).contains(&id) {
+            return Err("GICv2 SPI outside configured lines".into());
+        }
+        self.pulse(id);
         Ok(())
     }
     fn set_ppi(&mut self, _core: usize, _id: usize, _high: bool) -> Result<(), String> {
@@ -569,5 +598,20 @@ mod tests {
             g.access(core, false, 16, 4, true, 3).unwrap();
             assert_eq!(g.access(core, false, 12, 4, false, 0).unwrap(), 1023);
         }
+    }
+    #[test]
+    fn clearing_pending_keeps_a_level_spi_pending_while_its_line_is_high() {
+        let mut g = Gic::new(2, 512);
+        g.access(0, true, 0, 4, true, 1).unwrap();
+        g.access(0, false, 0, 4, true, 1).unwrap();
+        g.access(0, false, 4, 4, true, 255).unwrap();
+        g.access(0, true, 0x100 + 8, 4, true, 1 << 19).unwrap();
+        g.access(0, true, 0x800 + 80, 4, true, 1 << 24).unwrap();
+        g.set_line(83, true);
+        g.access(0, true, 0x280 + 8, 4, true, 1 << 19).unwrap();
+        assert_eq!(g.next_irq(0), Some(83));
+        g.set_line(83, false);
+        g.access(0, true, 0x280 + 8, 4, true, 1 << 19).unwrap();
+        assert_eq!(g.next_irq(0), None);
     }
 }

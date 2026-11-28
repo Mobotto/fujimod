@@ -9,7 +9,12 @@
 //! a frame whose first byte is 0: the only writer of +0x210 (0xc35254 from
 //! 0x16b76fc) always passes 8, and the section-6 table builder (0x17f67f4)
 //! fills the block with eight register frames (0x1d..0x24 in REC) or with
-//! five start-up frames followed by zero frames. The imaging-side chip
+//! five start-up frames followed by zero frames. The GFX 50R 3.11
+//! driver (0x1a13e6c write, 0x1a13f80 read) uses byte addresses instead:
+//! `0x02`/`0x03 register value` and `0x82`/`0x83 register`; leaving SETUP
+//! for REC writes registers and reads them back until they match (0x1b57d70).
+//! A `0x82` read takes a byte-address register once one was written there.
+//! The imaging-side chip
 //! is a register file per channel and select: a read returns the last value
 //! written there; the start-up writes a register and reads it back until it
 //! matches. What the chip does with the values is not modeled. Commands
@@ -60,6 +65,7 @@ use fujimod_emulator_devices::{Cx, Device};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
 
 /// Register window size in bytes.
 pub const WINDOW: u64 = 0x1000;
@@ -96,6 +102,25 @@ pub const WHITE: u16 = 16383;
 pub const TILE_PHASE: (u64, u64) = (4, 2);
 use crate::development::XTRANS;
 
+/// The raster programmed at the sensor DMA port, shared with its consumer.
+#[derive(Default)]
+pub(crate) struct ReadoutGeometry {
+    destination: u64,
+    stride: u64,
+    lines: u64,
+}
+
+impl ReadoutGeometry {
+    pub(crate) fn contains(&self, address: u64, stride: u64) -> bool {
+        stride == self.stride
+            && address
+                .checked_sub(self.destination)
+                .is_some_and(|offset| offset < self.stride * self.lines)
+    }
+}
+
+pub(crate) type ReadoutPort = Arc<Mutex<ReadoutGeometry>>;
+
 /// A sensor readout unit: its channel offset, level interrupt and the ticks
 /// a readout takes. With a frame period the readout begins at the first frame
 /// after its start (frames at multiples of the period, as the frame sync
@@ -110,6 +135,8 @@ pub struct Readout {
     pub frame_period: Option<u64>,
 }
 const READ: u8 = 0x82;
+const BYTE_WRITES: [u8; 2] = [0x02, 0x03];
+const BYTE_READ: u8 = 0x83;
 
 /// One register-bus frame the guest sent, recorded only by an opt-in log
 /// ([`Control::with_write_log`]). `sequence` counts every recorded frame; the
@@ -135,6 +162,8 @@ struct State {
     /// (select, register) -> value.
     chip: Vec<((u8, u16), u8)>,
     received: u8,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    byte_chip: Vec<((u8, u8), u8)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     readout_due: Option<u64>,
     #[serde(default, skip_serializing_if = "is_zero")]
@@ -148,11 +177,14 @@ pub struct Control {
     words: BTreeMap<u64, u32>,
     chip: BTreeMap<(u8, u16), u8>,
     received: u8,
+    /// (select, byte register) -> value, for the GFX 50R frames.
+    byte_chip: BTreeMap<(u8, u8), u8>,
     readout: Option<Readout>,
     readout_due: Option<u64>,
     readout_status: u32,
     /// The readout writes the declared sensor frame.
     sensor_frame: bool,
+    readout_port: Option<ReadoutPort>,
     /// Host RGB image (width, height, rows of red, green and blue bytes)
     /// written instead of the virtual scene.
     sensor_image: Option<(u64, u64, std::sync::Arc<[u8]>)>,
@@ -180,10 +212,12 @@ impl Control {
             words: BTreeMap::new(),
             chip: BTreeMap::new(),
             received: 0,
+            byte_chip: BTreeMap::new(),
             readout: None,
             readout_due: None,
             readout_status: 0,
             sensor_frame: false,
+            readout_port: None,
             sensor_image: None,
             write_log: None,
             write_log_sequence: 0,
@@ -210,6 +244,22 @@ impl Control {
         }
         self.sensor_frame = true;
         Ok(self)
+    }
+    pub(crate) fn with_readout_port(mut self, port: ReadoutPort) -> Self {
+        self.readout_port = Some(port);
+        self.publish_readout_geometry();
+        self
+    }
+    fn publish_readout_geometry(&self) {
+        if let (Some(port), Some(readout)) = (&self.readout_port, self.readout) {
+            let word = |offset| u64::from(self.word(readout.offset + offset));
+            let geometry = ReadoutGeometry {
+                destination: word(READOUT_DESTINATION),
+                stride: word(READOUT_STRIDE),
+                lines: word(READOUT_LINES),
+            };
+            *port.lock().unwrap() = geometry;
+        }
     }
     /// The declared sensor frame takes its picture from a host RGB image of
     /// `width` x `height` pixels instead of the virtual scene.
@@ -402,9 +452,22 @@ impl Control {
                     self.chip.insert(key(frame), frame[3]);
                     self.log(cx, select, true, key(frame).1, frame[3]);
                 }
+                READ if self.byte_chip.contains_key(&(select, frame[1])) => {
+                    self.received = self.byte_chip[&(select, frame[1])];
+                }
                 READ => {
                     self.received = self.chip.get(&key(frame)).copied().unwrap_or(0);
                     self.log(cx, select, false, key(frame).1, self.received);
+                }
+                op if BYTE_WRITES.contains(&op) => {
+                    self.byte_chip.insert((select, frame[1]), frame[2]);
+                }
+                BYTE_READ => {
+                    self.received = self
+                        .byte_chip
+                        .get(&(select, frame[1]))
+                        .copied()
+                        .unwrap_or(0);
                 }
                 _ => return cx.unsupported("Unrecognized imaging bus frame"),
             }
@@ -493,6 +556,14 @@ impl Device for Control {
         } else {
             self.words.insert(offset, value);
         }
+        if self.readout.is_some_and(|r| {
+            matches!(
+                offset.checked_sub(r.offset),
+                Some(READOUT_DESTINATION | READOUT_STRIDE | READOUT_LINES)
+            )
+        }) {
+            self.publish_readout_geometry();
+        }
     }
     fn advance(&mut self, cx: &mut Cx<'_>) {
         let Some(r) = self.readout else { return };
@@ -558,6 +629,7 @@ impl Control {
             words: self.words.clone(),
             chip: self.chip.iter().map(|(k, v)| (*k, *v)).collect(),
             received: self.received,
+            byte_chip: self.byte_chip.iter().map(|(k, v)| (*k, *v)).collect(),
             readout_due: self.readout_due,
             readout_status: self.readout_status,
         }
@@ -568,6 +640,10 @@ impl Control {
             .iter()
             .any(|(o, v)| o & 3 != 0 || *o >= WINDOW || *v == 0)
             || state.chip.iter().any(|((select, _), _)| *select > 0x1f)
+            || state
+                .byte_chip
+                .iter()
+                .any(|((select, _), _)| *select > 0x1f)
             || self.readout.is_none() && (state.readout_due.is_some() || state.readout_status != 0)
             || state.readout_status & !READOUT_DONE != 0
         {
@@ -579,9 +655,11 @@ impl Control {
         self.words = state.words;
         self.chip = state.chip.into_iter().collect();
         self.received = state.received;
+        self.byte_chip = state.byte_chip.into_iter().collect();
         self.readout_due = state.readout_due;
         self.readout_status = state.readout_status;
         self.publish_integration();
+        self.publish_readout_geometry();
     }
 }
 
@@ -802,6 +880,45 @@ mod tests {
         other.restore(&saved).unwrap();
         assert_eq!(read(&mut other, &mut h, unit + 0x20), 1);
         assert!(Control::new(BASE).unwrap().restore(&saved).is_err());
+    }
+
+    #[test]
+    fn the_readout_port_tracks_programmed_geometry_through_restore() {
+        let unit = Readout {
+            offset: 0xc0,
+            irq: 98,
+            ticks: 10,
+            frame_period: None,
+        };
+        let port = ReadoutPort::default();
+        let mut control = Control::new(BASE)
+            .unwrap()
+            .with_readout(unit)
+            .unwrap()
+            .with_readout_port(port.clone());
+        let mut host = TestHost::new();
+        let address = BASE + unit.offset;
+        write(&mut control, &mut host, address + READOUT_LINES, 12);
+        write(&mut control, &mut host, address + READOUT_STRIDE, 32);
+        write(
+            &mut control,
+            &mut host,
+            address + READOUT_DESTINATION,
+            0x1000,
+        );
+        assert!(port.lock().unwrap().contains(0x1020, 32));
+        assert!(!port.lock().unwrap().contains(0x1020, 16));
+        assert!(!port.lock().unwrap().contains(0x1180, 32));
+        let saved = control.save();
+        write(
+            &mut control,
+            &mut host,
+            address + READOUT_DESTINATION,
+            0x2000,
+        );
+        assert!(!port.lock().unwrap().contains(0x1020, 32));
+        control.restore(&saved).unwrap();
+        assert!(port.lock().unwrap().contains(0x1020, 32));
     }
 
     #[test]

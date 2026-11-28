@@ -186,7 +186,10 @@ def sync(repository: Repository) -> Result:
 def fetch(repository: Repository, name: str) -> str | None:
     """Origin's commit for branch ``name``, or None when origin has no such branch."""
     fetched = repository.git(
-        "fetch", "-q", "origin", f"+refs/heads/{name}:refs/remotes/origin/{name}",
+        "fetch",
+        "-q",
+        "origin",
+        f"+refs/heads/{name}:refs/remotes/origin/{name}",
         check=False,
     )
     if fetched.returncode:
@@ -224,35 +227,51 @@ class Rebased:
     pushed: bool
     moved: Result | None = None
     dropped: int = 0
+    commits: dict[str, str] = field(default_factory=dict)
 
 
 def replay(
-    repository: Repository, onto: str, commits: list[str]
+    repository: Repository,
+    onto: str,
+    commits: list[str],
+    pin_maps: dict[str, dict[str, str]] | None = None,
+    replayed: dict[str, str] | None = None,
 ) -> tuple[str, int, int]:
     """Copy ``commits`` (oldest first) onto ``onto`` without touching any checkout.
 
     A commit whose change ``onto`` already has, such as a stacked base's commit
-    that landed on main by rebase, is dropped. Returns the new head and the
+    that landed on main by rebase, is dropped. ``pin_maps`` names a submodule
+    path and its old-to-new commits from the submodule's own rebase; ``replayed``
+    receives the mapping this replay produced. Returns the new head and the
     numbers of commits kept and dropped.
     """
     head = onto
     kept = dropped = 0
+    cache: dict[tuple[str, str], str | None] = {}
     for commit in commits:
-        parents = repository.output("rev-list", "--parents", "-n", "1", commit).split()[1:]
+        parents = repository.output("rev-list", "--parents", "-n", "1", commit).split()[
+            1:
+        ]
         if len(parents) != 1:
             raise Failure(f"{commit[:10]} is a merge; rebase it by hand")
+        moved = moved_pins(repository, commit, parents[0], cache, pin_maps)
         merged = repository.git(
-            "merge-tree", "--write-tree", "--name-only", "--no-messages",
-            f"--merge-base={parents[0]}", head, commit, check=False,
+            "merge-tree",
+            "--write-tree",
+            "--name-only",
+            "--no-messages",
+            f"--merge-base={parents[0]}",
+            head,
+            commit,
+            check=False,
         )
+        lines = merged.stdout.strip().splitlines()
         if merged.returncode:
-            lines = merged.stdout.strip().splitlines()
-            subject = repository.output("log", "-1", "--format=%s", commit)
-            raise Failure(
-                f"{commit[:10]} {subject!r} does not apply onto {onto[:10]}; nothing was "
-                "changed. Conflicting files: " + ", ".join(lines[1:] or ["(unknown)"])
+            tree = resolve_pinned_submodules(
+                repository, onto, commit, parents[0], lines, cache, pin_maps
             )
-        tree = merged.stdout.split()[0]
+        else:
+            tree = tree_with_pins(repository, lines[0], moved) if moved else lines[0]
         if tree == repository.output("rev-parse", f"{head}^{{tree}}"):
             dropped += 1
             continue
@@ -270,11 +289,215 @@ def replay(
         head = repository.git(
             "commit-tree", tree, "-p", head, env=env, input=message
         ).stdout.strip()
+        if replayed is not None:
+            replayed[commit] = head
     return head, kept, dropped
 
 
-def rebase(repository: Repository, base: str) -> Rebased:
-    """Rebase the checked-out topic branch onto origin's ``base`` and push it."""
+def patch_id(repository: Repository, commit: str) -> str | None:
+    """The stable patch id of one commit, or None when it carries no diff."""
+    shown = repository.git(
+        "show", "--no-color", "--no-ext-diff", "--format=", commit, check=False
+    )
+    if shown.returncode or not shown.stdout.strip():
+        return None
+    shown = shown.stdout
+    identified = subprocess.run(
+        ["git", "patch-id", "--stable"],
+        cwd=repository.root,
+        input=shown,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if identified.returncode or not identified.stdout.strip():
+        return None
+    return identified.stdout.split()[0]
+
+
+def rebased_pin(
+    submodule: Repository,
+    pinned: str,
+    cache: dict[tuple[str, str], str | None],
+    mapping: dict[str, str] | None = None,
+) -> str | None:
+    """The submodule commit with ``pinned``'s patch id on its current branch."""
+    if mapping is not None and pinned in mapping:
+        return mapping[pinned]
+    key = (str(submodule.root), pinned)
+    if key in cache:
+        return cache[key]
+    found = None
+    if submodule.git("cat-file", "-e", f"{pinned}^{{commit}}", check=False).returncode:
+        # A pin from a merged and deleted branch: fetch it to find its twin.
+        submodule.git("fetch", "-q", "origin", pinned, check=False)
+    if (
+        submodule.git("cat-file", "-e", f"{pinned}^{{commit}}", check=False).returncode
+        == 0
+        and submodule.git(
+            "merge-base", "--is-ancestor", pinned, "HEAD", check=False
+        ).returncode
+        == 0
+    ):
+        found = pinned
+    if found is None:
+        wanted = patch_id(submodule, pinned)
+        if wanted is not None:
+            subject = submodule.output("log", "-1", "--format=%s", pinned)
+            candidates = submodule.git(
+                "log",
+                "--format=%H",
+                "--fixed-strings",
+                "--grep",
+                subject,
+                "HEAD",
+                check=False,
+            ).stdout.split()
+            for candidate in candidates:
+                if patch_id(submodule, candidate) == wanted:
+                    found = candidate
+                    break
+            if found is None:
+                # A replay that resolved a conflict changes the patch id but
+                # keeps the subject, author and author time.
+                identity = "%an%x00%ae%x00%at%x00%s"
+                original = submodule.output("log", "-1", f"--format={identity}", pinned)
+                twins = [
+                    candidate
+                    for candidate in candidates
+                    if submodule.output("log", "-1", f"--format={identity}", candidate)
+                    == original
+                ]
+                if len(twins) == 1:
+                    found = twins[0]
+    cache[key] = found
+    return found
+
+
+def moved_pins(
+    repository: Repository,
+    commit: str,
+    parent: str,
+    cache: dict[tuple[str, str], str | None],
+    pin_maps: dict[str, dict[str, str]] | None = None,
+) -> dict[str, str]:
+    """Pins this commit moves to commits no longer on the submodule's branch.
+
+    A submodule checked out on a branch is rebased first; its old commits have
+    new twins. A pin the commit moves is rewritten to the twin with the same
+    patch id. A detached submodule follows the superproject's pin and is left
+    alone.
+    """
+    targets: dict[str, str] = {}
+    for path in repository.names("diff", "--no-renames", parent, commit):
+        old = entry(repository, parent, path)
+        new = entry(repository, commit, path)
+        if (
+            old is None
+            or new is None
+            or old[0] != GITLINK
+            or new[0] != GITLINK
+            or old[1] == new[1]
+        ):
+            continue
+        root = Path(repository.root, path)
+        if not Path(root, ".git").exists():
+            continue
+        submodule = Repository(root)
+        if submodule.git("symbolic-ref", "-q", "HEAD", check=False).returncode:
+            continue
+        target = rebased_pin(submodule, new[1], cache, (pin_maps or {}).get(path))
+        if target is None:
+            raise Failure(
+                f"{commit[:10]} pins {path} at {new[1]}, but no commit on its branch "
+                "has the same patch id; rebase the submodule first, then this branch"
+            )
+        if target != new[1]:
+            targets[path] = target
+    return targets
+
+
+def tree_with_pins(repository: Repository, tree: str, pins: dict[str, str]) -> str:
+    """``tree`` with submodule gitlinks replaced, edited in a private index."""
+    with tempfile.TemporaryDirectory(prefix="fujimod-rebase-index-") as scratch:
+        env = dict(os.environ, GIT_INDEX_FILE=str(Path(scratch, "index")))
+        repository.git("read-tree", tree, env=env)
+        for path, pinned in pins.items():
+            repository.git(
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                f"{GITLINK},{pinned},{path}",
+                env=env,
+            )
+        return repository.git("write-tree", env=env).stdout.strip()
+
+
+def resolve_pinned_submodules(
+    repository: Repository,
+    onto: str,
+    commit: str,
+    parent: str,
+    merged: list[str],
+    cache: dict[tuple[str, str], str | None],
+    pin_maps: dict[str, dict[str, str]] | None = None,
+) -> str:
+    """The merged tree of a commit whose only conflicts are submodule pins.
+
+    A pin the commit moves is mapped to the rebased submodule commit with the
+    same patch id; a pin it leaves alone keeps the new base's value. Anything
+    else is a conflict someone has to resolve.
+    """
+    subject = repository.output("log", "-1", "--format=%s", commit)
+    tree = merged[0] if merged else ""
+    conflicts = merged[1:]
+    if not conflicts:
+        raise Failure(
+            f"{commit[:10]} {subject!r} does not apply onto {onto[:10]}; nothing was "
+            "changed. Conflicting files: (unknown)"
+        )
+    resolved: dict[str, str] = {}
+    for path in conflicts:
+        old = entry(repository, parent, path)
+        new = entry(repository, commit, path)
+        if old is None or old[0] != GITLINK or (new is not None and new[0] != GITLINK):
+            raise Failure(
+                f"{commit[:10]} {subject!r} does not apply onto {onto[:10]}; nothing was "
+                "changed. Conflicting files: " + ", ".join(conflicts)
+            )
+        if new is None:
+            raise Failure(
+                f"{commit[:10]} deletes the pin {path}; rebase that change by hand"
+            )
+        if new[1] == old[1]:
+            # The commit leaves this pin alone, so the new base's pin stands.
+            continue
+        submodule = Repository(Path(repository.root, path))
+        target = rebased_pin(submodule, new[1], cache, (pin_maps or {}).get(path))
+        if target is None:
+            raise Failure(
+                f"{commit[:10]} pins {path} at {new[1]}, but no commit on its branch "
+                "has the same patch id; rebase the submodule first, then this branch"
+            )
+        resolved[path] = target
+    if not tree:
+        raise Failure(
+            f"{commit[:10]} {subject!r} does not apply onto {onto[:10]}; nothing was "
+            "changed. Conflicting files: " + ", ".join(conflicts)
+        )
+    return tree_with_pins(repository, tree, resolved)
+
+
+def rebase(
+    repository: Repository,
+    base: str,
+    pin_maps: dict[str, dict[str, str]] | None = None,
+) -> Rebased:
+    """Rebase the checked-out topic branch onto origin's ``base`` and push it.
+
+    ``pin_maps`` passes each submodule's own rebase mapping (path to old-to-new
+    commits) into ``replay`` so its pins follow the replayed commits.
+    """
     ref = repository.branch()
     name = ref.removeprefix("refs/heads/")
     if name == base:
@@ -289,14 +512,30 @@ def rebase(repository: Repository, base: str) -> Rebased:
         commits = repository.output(
             "rev-list", "--reverse", "--topo-order", f"{onto}..{current}"
         ).split()
+        # A commit whose patch already landed under another ID, such as a
+        # stacked base merged by rebase, is dropped before replaying: replaying
+        # an early commit of a landed series onto its final state conflicts.
+        landed = {
+            line.split()[1]
+            for line in repository.output("cherry", onto, current).splitlines()
+            if line.startswith("- ")
+        }
         moved = None
         head = current
         kept = dropped = 0
+        commits_mapped: dict[str, str] = {}
         if not ancestor(repository, onto, current):
-            head, kept, dropped = replay(repository, onto, commits)
+            head, kept, dropped = replay(
+                repository,
+                onto,
+                [commit for commit in commits if commit not in landed],
+                pin_maps,
+                commits_mapped,
+            )
+            dropped += sum(commit in landed for commit in commits)
             moved = advance(repository, ref, current, head)
         if pushed_before == head:
-            return Rebased(head, kept, False, moved, dropped)
+            return Rebased(head, kept, False, moved, dropped, commits_mapped)
         lease = f"--force-with-lease=refs/heads/{name}:{pushed_before or ''}"
         pushed = repository.git(
             "push", "-q", lease, "origin", f"{head}:refs/heads/{name}", check=False
@@ -307,7 +546,7 @@ def rebase(repository: Repository, base: str) -> Rebased:
                 "moved or refused); run the sync again:\n" + pushed.stderr.strip()
             )
         repository.git("update-ref", f"refs/remotes/origin/{name}", head)
-        return Rebased(head, kept, True, moved, dropped)
+        return Rebased(head, kept, True, moved, dropped, commits_mapped)
 
 
 def advance(repository: Repository, ref: str, current: str, remote: str) -> Result:
@@ -524,16 +763,23 @@ def run(args: argparse.Namespace, repo: Path) -> None:
     report(result)
 
 
-def rebase_and_report(repository: Repository, base: str) -> None:
-    rebased = rebase(repository, base)
+def rebase_and_report(
+    repository: Repository,
+    base: str,
+    pin_maps: dict[str, dict[str, str]] | None = None,
+) -> Rebased:
+    rebased = rebase(repository, base, pin_maps)
     report(rebased.moved)
     if rebased.replayed or rebased.dropped:
-        dropped = f", dropped {rebased.dropped} it already has" if rebased.dropped else ""
+        dropped = (
+            f", dropped {rebased.dropped} it already has" if rebased.dropped else ""
+        )
         print(f"sync: replayed {rebased.replayed} commits onto origin/{base}{dropped}")
     print(
         f"sync: at {rebased.head[:10]}"
         + ("; pushed" if rebased.pushed else "; origin already has it")
     )
+    return rebased
 
 
 def report(result: Result | None) -> None:

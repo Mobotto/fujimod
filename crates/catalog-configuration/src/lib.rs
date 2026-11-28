@@ -9,7 +9,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub mod application_inputs;
+pub mod processor;
 use fujimod_catalog_run_inputs::*;
+pub use processor::{PROCESSOR_EMULATION_SCHEMA_URI, ProcessorEmulation};
 
 pub const RUN_CONFIGURATION_SCHEMA_URI: &str =
     "https://fujimod.com/schemas/emulator-run-configuration.schema.json";
@@ -65,6 +67,26 @@ pub struct RunConfiguration {
     /// External scene inputs generated for this run.
     #[serde(default)]
     pub scene: Option<RunScene>,
+    /// Functional per-byte times the emulator gives control buses in this run; none is measured.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bus_byte_times: Vec<RunBusByteTime>,
+    /// Serial blocks this run emulates with the polled transport in place of their full model.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub polled_serial_blocks: Vec<String>,
+    /// Test signals this run presents to audio serial receivers; a block without one models only its reset handshake.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub audio_signals: Vec<RunAudioSignal>,
+    /// Imaging input blocks whose word 15 reports idle while their run bit is clear: an
+    /// inferred stand-in a run's recording task waits for.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub idle_status_blocks: Vec<String>,
+    /// Serial blocks whose companion interrupt line is unknown and which this run's firmware
+    /// never observes (no pending-register read); a raised interrupt reaches no input.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unobserved_interrupt_blocks: Vec<String>,
+    /// SD clock dividers the run's stock driver programs; a faster clock than its step refuses.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sd_clock_steps: Vec<RunSdClockSteps>,
     /// Named overlays to apply in declaration order.
     pub overlays: Vec<String>,
     /// Browser camera attachments declared by a selected overlay.
@@ -188,6 +210,8 @@ pub enum RunStart {
     Loader,
     /// Enter through a removable-card boot entry.
     SdCard,
+    /// Enter the firmware's boot-setup stage from internal flash, in place of the boot ROM.
+    Setup,
 }
 
 /// Intended operation selected by a run configuration.
@@ -329,6 +353,24 @@ pub struct RunPowerOnSettings {
     pub camera: Option<String>,
     /// Requested settings by name and value name, such as `setup: done`.
     pub requested: BTreeMap<String, String>,
+}
+
+/// The native serial registers that carry an MCU packet.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(
+    all(target_arch = "wasm32", not(target_os = "emscripten")),
+    derive(tsify::Tsify),
+    tsify(hashmap_as_object, missing_as_null)
+)]
+pub struct RunMcuPacket {
+    /// Native node owning the serial endpoint.
+    pub node: String,
+    /// Route index of the registers endpoint.
+    pub route: u64,
+    /// First register the packet's bytes occupy.
+    pub first_register: u64,
 }
 
 impl RunPowerOnSettings {
@@ -949,6 +991,17 @@ impl RunOverlay {
         fujimod_catalog_identity::validate_id(&self.configuration_id)?;
         match &self.change {
             RunOverlayChange::Preset { preset } => preset.validate(),
+            RunOverlayChange::UsbConnection {
+                hardware_selection, ..
+            } => {
+                if let Some(hardware) = hardware_selection {
+                    if let Some(id) = &hardware.soc_profile_id {
+                        fujimod_catalog_identity::validate_id(id)?;
+                    }
+                    fujimod_catalog_identity::validate_id(&hardware.body_profile_id)?;
+                }
+                Ok(())
+            }
             RunOverlayChange::Execution { execution } => {
                 if execution.quantum == 0 {
                     return Err("run quantum must be positive".into());
@@ -976,8 +1029,18 @@ impl RunOverlay {
 pub enum RunOverlayChange {
     /// Select a closed set of startup inputs and device policies.
     Preset { preset: RunPreset },
-    /// Connect or disconnect the declared USB cable.
-    UsbConnection { connected: bool },
+    /// Connect or disconnect the declared USB cable, selecting the body
+    /// hardware profile that models the attached port.
+    UsbConnection {
+        connected: bool,
+        /// Body hardware profile selected with the cable's connection.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hardware_selection: Option<fujimod_catalog_construction::HardwareSelection>,
+    },
+    /// Request named camera settings on top of the configuration's own.
+    Settings {
+        requested: std::collections::BTreeMap<String, String>,
+    },
     /// Select another named firmware entry.
     Start { start: RunStart },
     /// Select one named run operation.
@@ -1019,6 +1082,16 @@ pub struct RunPreset {
     /// Startup values and scheduling limits keyed by native device identity.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub native_device_inputs: BTreeMap<String, RunNativeDeviceInputs>,
+    /// Board timer rate for a run that declares no startup inputs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ticks_per_second: Option<u64>,
+    /// Settings the camera starts with when the run declares no startup inputs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings: Option<RunPowerOnSettings>,
+    /// Native serial endpoint that carries the MCU packet for a body with no
+    /// attached microcontroller part.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcu: Option<RunMcuPacket>,
     /// Caller-supplied persistent scene inputs keyed by medium identity.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub nand_inputs: BTreeMap<String, RunNandSceneInput>,
@@ -1096,7 +1169,9 @@ impl RunPreset {
             fujimod_catalog_identity::validate_id(&observer.scanout)?;
         }
         if let Some(hardware) = &self.hardware_selection {
-            fujimod_catalog_identity::validate_id(&hardware.soc_profile_id)?;
+            if let Some(id) = &hardware.soc_profile_id {
+                fujimod_catalog_identity::validate_id(id)?;
+            }
             fujimod_catalog_identity::validate_id(&hardware.body_profile_id)?;
         }
         if let Some(id) = &self.firmware_inputs_id {
@@ -1190,6 +1265,65 @@ pub enum RunExecutionScope {
     IsolatedDriver,
     #[serde(rename = "offline-boot-development")]
     OfflineBootDevelopment,
+}
+
+/// Board ticks one control-bus block takes to move a byte.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "schema", schemars(deny_unknown_fields))]
+#[cfg_attr(
+    all(target_arch = "wasm32", not(target_os = "emscripten")),
+    derive(tsify::Tsify),
+    tsify(hashmap_as_object, missing_as_null)
+)]
+pub struct RunBusByteTime {
+    /// Control-bus block the time applies to.
+    pub block_id: String,
+    /// Board ticks per byte.
+    pub ticks: u64,
+}
+
+/// The clock-divider ladder a stock SD driver programs on one host.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "schema", schemars(deny_unknown_fields))]
+#[cfg_attr(
+    all(target_arch = "wasm32", not(target_os = "emscripten")),
+    derive(tsify::Tsify),
+    tsify(hashmap_as_object, missing_as_null)
+)]
+pub struct RunSdClockSteps {
+    /// SD host block.
+    pub block_id: String,
+    /// Interface clock configuration under which the steps hold.
+    pub interface: u8,
+    /// Divider for a default-speed card.
+    pub default_speed: u16,
+    /// Divider for a high-speed card.
+    pub high_speed: u16,
+}
+
+/// A host test signal presented to an audio serial receiver.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "schema", schemars(deny_unknown_fields))]
+#[cfg_attr(
+    all(target_arch = "wasm32", not(target_os = "emscripten")),
+    derive(tsify::Tsify),
+    tsify(hashmap_as_object, missing_as_null)
+)]
+pub struct RunAudioSignal {
+    /// Audio serial block receiving the signal.
+    pub block_id: String,
+    /// Declared sample rate; the serial clock dividers are not decoded.
+    pub sample_rate_hz: u64,
+    /// Sine tone frequency.
+    pub tone_hz: u64,
+    /// Sine tone amplitude in thousandths of full scale.
+    pub tone_amplitude_thousandths: u16,
 }
 
 /// Execution policy selected by the run configuration.
@@ -1469,7 +1603,11 @@ mod tests {
         else {
             panic!("image input");
         };
-        input.cfa.pop();
+        input
+            .cfa
+            .as_mut()
+            .expect("catalog image input declares a CFA")
+            .pop();
         assert!(config.validate("x70-110-runtime").is_err());
     }
 
@@ -1605,7 +1743,10 @@ mod tests {
             schema: 1,
             id: "x70-110-rec-usb".into(),
             configuration_id: "x70-110-rec".into(),
-            change: RunOverlayChange::UsbConnection { connected: true },
+            change: RunOverlayChange::UsbConnection {
+                connected: true,
+                hardware_selection: None,
+            },
         };
         assert!(overlay.validate("x70-110-rec-usb", "x70-110-rec").is_ok());
         assert!(overlay.validate("x70-110-rec-usb", "different").is_err());
@@ -1615,7 +1756,26 @@ mod tests {
         assert_eq!(bundled.configuration_id, "x70-110-rec");
         assert_eq!(
             bundled.change,
-            RunOverlayChange::UsbConnection { connected: true }
+            RunOverlayChange::UsbConnection {
+                connected: true,
+                hardware_selection: Some(fujimod_catalog_construction::HardwareSelection {
+                    soc_profile_id: None,
+                    body_profile_id: "x70-110-browser-usb".into(),
+                }),
+            }
+        );
+    }
+
+    #[test]
+    fn xe5_bundles_an_sd_card_start() {
+        let config = RunConfiguration::bundled("xe5-112").unwrap();
+        let overlay = RunOverlay::bundled("xe5-112-sd-card-start").unwrap();
+        overlay.validate(&overlay.id, &config.id).unwrap();
+        assert_eq!(
+            overlay.change,
+            RunOverlayChange::Start {
+                start: RunStart::SdCard
+            }
         );
     }
 

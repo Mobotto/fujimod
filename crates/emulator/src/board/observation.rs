@@ -1,7 +1,11 @@
 //! Explicit, bounded CPU/bus observation. No device consumes these records.
 pub mod calls;
+mod execution_metrics;
 pub mod ranges;
 use super::{Board, State, factory::MemoryMap, scalar};
+pub use execution_metrics::{
+    PublishedFastReadMappingKey, RegisterAccessKey, RegisterAccessSnapshot, RegisterAccessTotals,
+};
 use fujimod_emulator_cpu::{Access, Cpu, Hook, HookId, HookRange, Model, Register, arm};
 use serde_json::{Value, json};
 use std::{
@@ -158,11 +162,14 @@ impl MemoryContext {
         if cpu.model() == Model::CortexR5F && tcm_overlap(&*cpu, address, size)? {
             return Err("Memory watch intersects a CPU-private TCM overlay".into());
         }
-        let byte_order = if scalar(&*cpu, Register::Pstate)? & (1 << 9) != 0 {
-            "big"
-        } else {
-            "little"
-        };
+        // ARMv7 CPSR bit 9 is E; AArch64 PSTATE bit 9 is the debug mask.
+        // The shared AArch64 execution graphs use the little-endian backend.
+        let byte_order =
+            if cpu.model() != Model::ArmV8A && scalar(&*cpu, Register::Pstate)? & (1 << 9) != 0 {
+                "big"
+            } else {
+                "little"
+            };
         let before = if source != "cpu-fetch" {
             if !(1..=16).contains(&size) {
                 return Err("Memory watch cannot capture this CPU access width".into());
@@ -189,7 +196,9 @@ impl MemoryContext {
         let extra = cpu
             .instruction_progress()
             .unwrap_or(state.accounted[self.core])
-            .saturating_sub(state.accounted[self.core]);
+            .saturating_sub(state.accounted[self.core])
+            // A fetch precedes its instruction, which progress already counts.
+            .saturating_sub(u64::from(source == "cpu-fetch"));
         let instructions = state.instructions.iter().sum::<u64>().saturating_add(extra);
         let elapsed = state
             .timeline
@@ -281,6 +290,21 @@ unsafe fn access(access: Access, address: u64, size: i32, value: i64, data: *mut
 unsafe fn fetch(address: u64, size: u32, data: *mut c_void) {
     let context = unsafe { &*data.cast::<MemoryContext>() };
     if let Err(error) = context.record("cpu-fetch", address, size as u64, None) {
+        context.fail(error);
+    }
+}
+/// `fetch` of an A-profile core: the program counter is virtual, so record
+/// the fetch at the address its MMU translates it to.
+unsafe fn translated_fetch(address: u64, size: u32, data: *mut c_void) {
+    let context = unsafe { &*data.cast::<MemoryContext>() };
+    let Some(cpu) = context.cpu.upgrade() else {
+        return;
+    };
+    // An untranslatable fetch aborts in the processor; it reads no memory.
+    let Ok(physical) = cpu.translate(address, Access::Fetch) else {
+        return;
+    };
+    if let Err(error) = context.record("cpu-fetch", physical, size as u64, None) {
         context.fail(error);
     }
 }
@@ -395,6 +419,40 @@ impl Board {
         sample_offsets: Vec<u64>,
         sample_bounds: Option<Span>,
     ) -> Result<Box<MemoryWatch>, String> {
+        self.memory_watch_begin_with_reads(
+            ranges,
+            limit,
+            maps,
+            true,
+            sample_addresses,
+            sample_offsets,
+            sample_bounds,
+        )
+    }
+
+    /// Observe bounded CPU writes to physical memory, without observing reads.
+    /// This is supported on AArch64 where a read/write hook would impose
+    /// unnecessary overhead on polling loops.
+    pub fn memory_write_watch_begin(
+        &self,
+        ranges: Vec<Span>,
+        limit: usize,
+        maps: Vec<MemoryMap>,
+    ) -> Result<Box<MemoryWatch>, String> {
+        self.memory_watch_begin_with_reads(ranges, limit, maps, false, vec![], vec![], None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn memory_watch_begin_with_reads(
+        &self,
+        ranges: Vec<Span>,
+        limit: usize,
+        maps: Vec<MemoryMap>,
+        observe_reads: bool,
+        sample_addresses: Vec<u64>,
+        sample_offsets: Vec<u64>,
+        sample_bounds: Option<Span>,
+    ) -> Result<Box<MemoryWatch>, String> {
         if (!sample_addresses.is_empty() && sample_addresses.len() != self.cpus.len())
             || sample_offsets.len() > 4
             || (!sample_offsets.is_empty()
@@ -407,22 +465,37 @@ impl Board {
         // backend checks them after the processor's own MMU/MPU translation
         // (`cputlb.c` dispatches `UC_HOOK_MEM_*` with the translated page), so
         // one physical range covers every virtual alias, and a remap needs no
-        // re-arming. AArch64 boards leave the backend's page-hook filter off,
-        // which would send every access through the slow path, so they stay
-        // refused.
+        // re-arming. AArch64's page-hook filter is disabled, so expose only a
+        // write-only watch there to keep polling reads out of the callback.
+        let incompatible = self.cpus.iter().enumerate().any(|(core, cpu)| {
+            if matches!(cpu.model(), Model::CortexR5F | Model::CortexA7)
+                || (cpu.model() == Model::ArmV8A && !observe_reads)
+            {
+                return false;
+            }
+            if observe_reads {
+                return true;
+            }
+            let decoder_views = self.state.borrow().decoders.observation_maps(core);
+            maps.iter().chain(&decoder_views).any(|map| {
+                map.core == core
+                    && ranges.iter().any(|&(lo, hi)| {
+                        map.physical < hi && lo < map.physical.saturating_add(map.size as u64)
+                    })
+            })
+        });
         if ranges.is_empty()
             || ranges.len() > 16384
             || limit == 0
             || limit > 1 << 22
             || ranges.iter().any(|&(lo, hi)| lo >= hi || hi > 1 << 32)
-            || self
-                .cpus
-                .iter()
-                .any(|cpu| !matches!(cpu.model(), Model::CortexR5F | Model::CortexA7))
+            || incompatible
         {
-            return Err(
-                "Memory watch requires bounded physical ranges and R5F or A7 processors".into(),
-            );
+            return Err(if observe_reads {
+                "Memory watch requires bounded physical ranges and R5F or A7 processors".into()
+            } else {
+                "Memory write watch requires bounded physical ranges and R5F, A7, or AArch64 processors".into()
+            });
         }
         if self.preservation_active() {
             return Err("A preservation observation conflicts with memory watch".into());
@@ -487,7 +560,7 @@ impl Board {
                 let mut hooks = vec![Hook::Memory {
                     callback: access,
                     data,
-                    read: true,
+                    read: observe_reads,
                     write: true,
                     range: HookRange::Inclusive {
                         begin,
@@ -495,9 +568,9 @@ impl Board {
                     },
                 }];
                 // Instruction hooks compare the virtual program counter, which
-                // only equals the physical range on an MPU/R-profile core with
-                // no MMU. An A-profile fetch of a watched range is not
-                // observable here; data reads and stores are.
+                // equals the physical range on an MPU/R-profile core with no
+                // MMU. An A-profile core observes every fetch once (below) and
+                // translates it through its MMU, as data accesses arrive.
                 if cpu.model() == Model::CortexR5F {
                     hooks.push(Hook::Instruction {
                         callback: fetch,
@@ -515,6 +588,20 @@ impl Board {
                             self.memory_watch_end(&mut watch)?;
                             return Err(error);
                         }
+                    }
+                }
+            }
+            if cpu.model() == Model::CortexA7 {
+                let hook = Hook::Instruction {
+                    callback: translated_fetch,
+                    data,
+                    range: HookRange::All,
+                };
+                match unsafe { cpu.install_hook(hook) } {
+                    Ok(id) => watch.hooks.push((core, id)),
+                    Err(error) => {
+                        self.memory_watch_end(&mut watch)?;
+                        return Err(error);
                     }
                 }
             }
@@ -558,7 +645,13 @@ impl PcRecorder {
         if limit == 0 || limit > 10_000_000 {
             return Err("PC trace needs a bound between 1 and 10000000 entries".into());
         }
-        Ok(Self { limit, records: PcEntries { entries: Vec::new(), omitted: 0 } })
+        Ok(Self {
+            limit,
+            records: PcEntries {
+                entries: Vec::new(),
+                omitted: 0,
+            },
+        })
     }
 
     pub fn record(&mut self, core: usize, pc: u64, size: u32) {
@@ -570,7 +663,13 @@ impl PcRecorder {
     }
 
     pub fn take(&mut self) -> PcEntries {
-        std::mem::replace(&mut self.records, PcEntries { entries: Vec::new(), omitted: 0 })
+        std::mem::replace(
+            &mut self.records,
+            PcEntries {
+                entries: Vec::new(),
+                omitted: 0,
+            },
+        )
     }
 }
 
@@ -604,7 +703,10 @@ impl PcTrace {
 
     fn detach(&mut self) {
         for TraceHook { cpu, hook, context } in self.hooks.drain(..) {
-            if cpu.upgrade().is_some_and(|cpu| cpu.remove_hook(hook).is_err()) {
+            if cpu
+                .upgrade()
+                .is_some_and(|cpu| cpu.remove_hook(hook).is_err())
+            {
                 // The CPU still owns a callback pointing at this context.
                 Box::leak(context);
             }
@@ -624,15 +726,27 @@ impl Board {
             return Err("PC tracing requires exact execution policy".into());
         }
         let records = Rc::new(RefCell::new(PcRecorder::new(limit)?));
-        let mut trace = PcTrace { records, hooks: Vec::new() };
+        let mut trace = PcTrace {
+            records,
+            hooks: Vec::new(),
+        };
         for (core, cpu) in self.cpus.iter().enumerate() {
-            let mut context = Box::new(TraceContext { core, records: trace.records.clone() });
-            let hook = unsafe { cpu.install_hook(Hook::Instruction {
-                callback: trace_pc,
-                data: (&mut *context as *mut TraceContext).cast(),
-                range: HookRange::All,
-            }) }?;
-            trace.hooks.push(TraceHook { cpu: Rc::downgrade(cpu), hook, context });
+            let mut context = Box::new(TraceContext {
+                core,
+                records: trace.records.clone(),
+            });
+            let hook = unsafe {
+                cpu.install_hook(Hook::Instruction {
+                    callback: trace_pc,
+                    data: (&mut *context as *mut TraceContext).cast(),
+                    range: HookRange::All,
+                })
+            }?;
+            trace.hooks.push(TraceHook {
+                cpu: Rc::downgrade(cpu),
+                hook,
+                context,
+            });
         }
         Ok(trace)
     }
@@ -694,6 +808,9 @@ impl super::State {
         pc: u64,
         cpu: &dyn Cpu,
     ) -> Result<bool, String> {
+        if self.entry_points[core].is_empty() {
+            return Ok(false);
+        }
         self.entry_points[core].retain(|entry| entry.strong_count() != 0);
         for entry in self.entry_points[core].iter().filter_map(Weak::upgrade) {
             if entry.hit(pc) {
@@ -954,9 +1071,11 @@ impl Board {
             hooks: vec![],
         });
         for (core, cpu) in self.cpus.iter().enumerate() {
-            if cpu.model() != Model::CortexR5F {
+            // Watched entries are program-counter addresses; an A-profile
+            // core matches them before its MMU translation.
+            if !matches!(cpu.model(), Model::CortexR5F | Model::CortexA7) {
                 self.function_watch_end(&mut watch)?;
-                return Err("Function watch requires R-profile processors".into());
+                return Err("Function watch requires ARMv7 R- or A-profile processors".into());
             }
             watch.contexts.push(Box::new(FunctionContext {
                 state: Rc::downgrade(&self.state),

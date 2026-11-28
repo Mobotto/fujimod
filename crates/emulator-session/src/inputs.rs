@@ -4,7 +4,18 @@ use super::contact_driver::{ControlChoice, ControlInput, QueueState};
 use fujimod_emulator_devices::parts::pins::Pin;
 use fujimod_emulator_devices::parts::switch_panel::{Signal, Spec, SwitchPanel};
 use std::collections::BTreeMap;
-use fujimod_emulator_devices::capability::{AnalogInputs, GravityInput, SerialStatus, TouchPanel};
+
+/// A body's physical controls: switch-panel wiring and the confirmation that
+/// paces inputs through it.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Panel {
+    pub wiring: Spec,
+    pub confirmation: super::contact_driver::Spec,
+}
+use fujimod_emulator_devices::capability::{
+    AnalogInputs, GpioInputs, GravityInput, ProximityInput, SerialStatus, TouchPanel,
+};
 
 /// Host-visible controls and their current positions.
 #[derive(Clone, Debug, serde::Serialize)]
@@ -21,7 +32,9 @@ pub struct ControlState {
 impl Session {
     pub fn adc_samples(&self, node: &str) -> Result<Vec<u16>, String> {
         self.board
-            .inspect_capability::<dyn AnalogInputs, _>(self.node(node)?, |adc| Ok(adc.samples().to_vec()))
+            .inspect_capability::<dyn AnalogInputs, _>(self.node(node)?, |adc| {
+                Ok(adc.samples().to_vec())
+            })
     }
     pub fn set_adc_samples(&mut self, node: &str, samples: &[u16]) -> Result<(), String> {
         if samples.len() != self.adc_samples(node)?.len() {
@@ -46,6 +59,15 @@ impl Session {
             .edit_capability::<dyn GravityInput, _>(self.node(node)?, |sensor| {
                 sensor.set_gravity_g(gravity)
             })
+    }
+    /// Install a compiled panel: its wiring and its input confirmation together.
+    pub fn install_panel(&mut self, panel: Panel) -> Result<(), String> {
+        self.configure_controls(panel.wiring)?;
+        if let Err(error) = self.configure_contact_driver(panel.confirmation) {
+            self.controls = None;
+            return Err(error);
+        }
+        Ok(())
     }
     pub fn configure_controls(&mut self, spec: Spec) -> Result<(), String> {
         if self.controls.is_some() {
@@ -76,6 +98,16 @@ impl Session {
                         return Err("control targets an absent analog channel".into());
                     }
                 }
+                Signal::Proximity {
+                    node,
+                    address,
+                    sample,
+                } => {
+                    self.board
+                        .inspect_capability::<dyn ProximityInput, _>(self.node(node)?, |input| {
+                            input.admit_sample(*address, *sample)
+                        })?;
+                }
                 Signal::SerialStatus {
                     node,
                     route,
@@ -83,16 +115,17 @@ impl Session {
                     ..
                 } => {
                     self.board
-                        .inspect_capability::<dyn SerialStatus, _>(
-                            self.node(node)?,
-                            |serial| serial.status_value(*route, *register).map(|_| ()),
-                        )?;
+                        .inspect_capability::<dyn SerialStatus, _>(self.node(node)?, |serial| {
+                            serial.status_value(*route, *register).map(|_| ())
+                        })?;
                 }
             }
         }
         for (node, changes) in pins {
-            self.resources.pads(node)?.admit_requests(&changes)?;
-            self.node(node)?;
+            self.board
+                .inspect_capability::<dyn GpioInputs, _>(self.node(node)?, |gpio| {
+                    gpio.admit_inputs(&changes)
+                })?;
         }
         Ok(())
     }
@@ -110,6 +143,16 @@ impl Session {
                     channel,
                     value,
                 } => analog.entry(node).or_default().push((*channel, *value)),
+                Signal::Proximity {
+                    node,
+                    address,
+                    sample,
+                } => {
+                    self.board.capability_input::<dyn ProximityInput, _>(
+                        self.node(node)?,
+                        |input, cx| input.set_sample(cx, *address, *sample),
+                    )?;
+                }
                 Signal::SerialStatus {
                     node,
                     route,
@@ -117,20 +160,21 @@ impl Session {
                     mask,
                     value,
                 } => {
-                    self.board
-                        .edit_capability::<dyn SerialStatus, _>(
-                            self.node(node)?,
-                            |serial| {
-                                let old = serial.status_value(*route, *register)?;
-                                serial.status_input(*route, *register, (old & !mask) | value)
-                            },
-                        )?;
+                    self.board.edit_capability::<dyn SerialStatus, _>(
+                        self.node(node)?,
+                        |serial| {
+                            let old = serial.status_value(*route, *register)?;
+                            serial.status_input(*route, *register, (old & !mask) | value)
+                        },
+                    )?;
                 }
             }
         }
         for (node, changes) in pins {
-            self.resources.pads(node)?.request_many(&changes)?;
-            self.board.inputs_changed(self.node(node)?)?;
+            self.board
+                .edit_capability::<dyn GpioInputs, _>(self.node(node)?, |gpio| {
+                    gpio.request_inputs(&changes)
+                })?;
         }
         for (node, changes) in analog {
             self.board
@@ -223,10 +267,9 @@ impl Session {
         script: &[fujimod_emulator_devices::parts::touch_input::ContactInput],
     ) -> Result<(), String> {
         self.board
-            .inspect_capability::<dyn TouchPanel, _>(
-                self.node(node)?,
-                |bus| bus.admit_touch(self.board.now(), script),
-            )
+            .inspect_capability::<dyn TouchPanel, _>(self.node(node)?, |bus| {
+                bus.admit_touch(self.board.now(), script)
+            })
     }
     pub fn touch(
         &mut self,
@@ -235,9 +278,7 @@ impl Session {
     ) -> Result<(), String> {
         let now = self.board.now();
         self.board
-            .edit_capability::<dyn TouchPanel, _>(self.node(node)?, |bus| {
-                bus.touch(now, script)
-            })
+            .edit_capability::<dyn TouchPanel, _>(self.node(node)?, |bus| bus.touch(now, script))
     }
     pub fn rotation(&self, id: &str, steps: i32) -> Result<(String, i32), String> {
         use super::contact_driver::Interface;
@@ -255,10 +296,14 @@ impl Session {
                 })
             })
             .ok_or("physical rotary control is unavailable")?;
-        let edges = steps.checked_mul(edges_per_step).ok_or("rotary step overflow")?;
-        self.resources
-            .encoder(node)?
-            .admit_edges(self.board.now(), edges)?;
+        let edges = steps
+            .checked_mul(edges_per_step)
+            .ok_or("rotary step overflow")?;
+        self.board
+            .inspect_capability::<dyn fujimod_emulator_devices::capability::RotaryInput, _>(
+                self.node(node)?,
+                |dial| dial.admit_edges(self.board.now(), edges),
+            )?;
         Ok((node.clone(), edges))
     }
     pub fn touch_input(
@@ -312,10 +357,9 @@ impl Session {
         if phase == "tap" {
             let period = self
                 .board
-                .inspect_capability::<dyn TouchPanel, _>(
-                    self.node(node)?,
-                    |bus| bus.touch_period(),
-                )?;
+                .inspect_capability::<dyn TouchPanel, _>(self.node(node)?, |bus| {
+                    bus.touch_period()
+                })?;
             event.tick = now.checked_add(period).ok_or("touch deadline overflow")?;
             event.phase = Phase::Up;
             script.push(event);

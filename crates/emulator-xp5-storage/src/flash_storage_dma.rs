@@ -53,9 +53,22 @@ impl Dma {
         }
     }
     fn copy(&mut self, cx: &mut Cx<'_>, n: usize) -> Result<(), String> {
+        // +0x2c is 3 on channel 0 and 5 elsewhere where a driver programs it (the NOR loader, the
+        // NAND stage's channel 2 fill). The boot-setup stage's own flash read channel never writes
+        // it, so its reset value 0 is accepted on either medium: the X-E5 1.12 stage reads its
+        // serial NOR through channel 0 that way (the identical stage reads serial NAND on the X-M5).
+        let programmed = if n == 0 { 3 } else { 5 };
+        let reset_mode_accepted = true;
         let r = &mut self.state.channels[n];
-        if r[0] != 0 || r[12] != 2 || r[13] != 0 || r[11] != if n == 0 { 3 } else { 5 } {
-            return Err("unsupported DMA channel mode".into());
+        if r[0] != 0
+            || r[12] != 2
+            || r[13] != 0
+            || !(r[11] == programmed || (reset_mode_accepted && r[11] == 0))
+        {
+            return Err(format!(
+                "unsupported DMA channel mode: channel {n} word0 {:#x} mode {:#x} word12 {:#x} word13 {:#x}",
+                r[0], r[11], r[12], r[13]
+            ));
         }
         let src = r[2] as u64 | ((r[1] & 7) as u64) << 32;
         let dst = r[7] as u64 | ((r[6] & 7) as u64) << 32;
@@ -88,8 +101,25 @@ impl Dma {
         if (flash_storage::BASE..flash_storage::BASE + flash_storage::SIZE).contains(&dst) {
             let mut s = match &self.medium {
                 crate::flash_storage::Medium::Nor(s) => s.lock().unwrap(),
-                crate::flash_storage::Medium::Nand(_) => {
-                    return Err("serial NAND storage takes no DMA program path".into())
+                crate::flash_storage::Medium::Nand(nand) => {
+                    // The aperture window is the program-load buffer of the serial-NAND
+                    // controller: its offset is the column within the page, and the controller's
+                    // program execute commits the page.
+                    let mut nand = nand.lock().unwrap();
+                    for row in 0..dc {
+                        let a = dst
+                            .checked_add(row as u64 * ds)
+                            .ok_or("DMA destination overflow")?
+                            - flash_storage::BASE;
+                        nand.load_program_data(a as usize, &bytes[row * dr..(row + 1) * dr])?;
+                    }
+                    let src = src + sc as u64 * ss;
+                    let dst = dst + dc as u64 * ds;
+                    r[1] = (src >> 32) as u32;
+                    r[2] = src as u32;
+                    r[6] = (dst >> 32) as u32;
+                    r[7] = dst as u32;
+                    return Ok(());
                 }
             };
             if !s.session.program_mode {
@@ -281,8 +311,12 @@ mod tests {
             flash_storage::Storage::new((0..32).collect()).unwrap(),
         ));
         let mut bus = TestBus::default();
-        bus.register(0xff939000, 0x1000, Box::new(Dma::new(crate::flash_storage::Medium::Nor(storage.clone()))))
-            .unwrap();
+        bus.register(
+            0xff939000,
+            0x1000,
+            Box::new(Dma::new(crate::flash_storage::Medium::Nor(storage.clone()))),
+        )
+        .unwrap();
         let mut h = RecordingHost {
             ram: vec![0xff; 64],
             events: vec![],
@@ -364,8 +398,12 @@ mod tests {
             flash_storage::Storage::new((0..32).collect()).unwrap(),
         ));
         let mut bus = TestBus::default();
-        bus.register(0xff939000, 0x1000, Box::new(Dma::new(crate::flash_storage::Medium::Nor(storage.clone()))))
-            .unwrap();
+        bus.register(
+            0xff939000,
+            0x1000,
+            Box::new(Dma::new(crate::flash_storage::Medium::Nor(storage.clone()))),
+        )
+        .unwrap();
         let mut h = RecordingHost {
             ram: vec![0xff; 64],
             events: vec![],
@@ -415,13 +453,109 @@ mod tests {
         assert!(h.irq);
     }
     #[test]
+    fn serial_nand_channel_copies_with_the_reset_mode_word() {
+        let mut image = vec![0xff; 0x20000];
+        image[0x10000..0x10004].copy_from_slice(&[1, 2, 3, 4]);
+        let storage = std::sync::Arc::new(std::sync::Mutex::new(
+            crate::nand_storage::NandStorage::new(image).unwrap(),
+        ));
+        let mut bus = TestBus::default();
+        bus.register(
+            0xff939000,
+            0x1000,
+            Box::new(Dma::new(crate::flash_storage::Medium::Nand(storage))),
+        )
+        .unwrap();
+        let mut h = RecordingHost {
+            ram: vec![0; 32],
+            events: vec![],
+            irq: false,
+            ..RecordingHost::default()
+        };
+        // One 4-byte row from flash offset 0x10000 to RAM 8; +0x2c is never written.
+        for (o, v) in [
+            (0x108, flash_storage::BASE + 0x10000),
+            (0x10c, 4),
+            (0x110, 4),
+            (0x114, 1),
+            (0x11c, 8),
+            (0x120, 4),
+            (0x124, 4),
+            (0x128, 1),
+            (0x130, 2),
+            (0x10, 3),
+            (0x20, 0x10001),
+            (4, 1),
+        ] {
+            wr(&mut bus, &mut h, o, v);
+        }
+        let (d, at, t) = h.events[0];
+        h.now = at;
+        bus.event(&mut Cx::new(&mut h, 0, 0, 0), d, t).unwrap();
+        assert_eq!(&h.ram[8..12], &[1, 2, 3, 4]);
+        assert_eq!(rd(&mut bus, &mut h, 0x18), 1);
+    }
+    #[test]
+    fn serial_nand_aperture_dma_loads_the_program_buffer() {
+        let storage = std::sync::Arc::new(std::sync::Mutex::new(
+            crate::nand_storage::NandStorage::new(vec![0xff; 0x20000]).unwrap(),
+        ));
+        let mut bus = TestBus::default();
+        bus.register(
+            0xff939000,
+            0x1000,
+            Box::new(Dma::new(crate::flash_storage::Medium::Nand(
+                storage.clone(),
+            ))),
+        )
+        .unwrap();
+        let mut h = RecordingHost {
+            ram: vec![0; 32],
+            events: vec![],
+            irq: false,
+            ..RecordingHost::default()
+        };
+        h.ram[4..8].copy_from_slice(&[9, 8, 7, 6]);
+        // One 4-byte row from RAM 4 to window offset 8.
+        for (o, v) in [
+            (0x108, 4),
+            (0x10c, 4),
+            (0x110, 4),
+            (0x114, 1),
+            (0x11c, flash_storage::BASE + 8),
+            (0x120, 4),
+            (0x124, 4),
+            (0x128, 1),
+            (0x130, 2),
+            (0x10, 3),
+            (0x20, 0x10001),
+            (4, 1),
+        ] {
+            wr(&mut bus, &mut h, o, v);
+        }
+        let (d, at, t) = h.events[0];
+        h.now = at;
+        bus.event(&mut Cx::new(&mut h, 0, 0, 0), d, t).unwrap();
+        let mut nand = storage.lock().unwrap();
+        nand.session.write_enable = true;
+        nand.execute_program(0).unwrap();
+        assert_eq!(
+            nand.read(6, 8).unwrap(),
+            [0xff, 0xff, 9, 8, 7, 6, 0xff, 0xff]
+        );
+    }
+    #[test]
     fn disable_cancels_deadline_and_stale_start_is_not_latched() {
         let storage = std::sync::Arc::new(std::sync::Mutex::new(
             flash_storage::Storage::new((0..32).collect()).unwrap(),
         ));
         let mut bus = TestBus::default();
-        bus.register(0xff939000, 0x1000, Box::new(Dma::new(crate::flash_storage::Medium::Nor(storage.clone()))))
-            .unwrap();
+        bus.register(
+            0xff939000,
+            0x1000,
+            Box::new(Dma::new(crate::flash_storage::Medium::Nor(storage.clone()))),
+        )
+        .unwrap();
         let mut h = RecordingHost {
             ram: vec![0xff; 64],
             events: vec![],

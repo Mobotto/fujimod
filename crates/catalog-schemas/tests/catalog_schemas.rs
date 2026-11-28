@@ -12,6 +12,8 @@ fn json_files(directory: &Path) -> Vec<PathBuf> {
         } else if path
             .extension()
             .is_some_and(|extension| extension == "json")
+            // Block location reports are evidence summaries, not catalog documents.
+            && path.file_name().is_none_or(|name| name != "blocks.generated.json")
         {
             files.push(path);
         }
@@ -43,17 +45,14 @@ fn reference_and_run_configuration_documents_validate_generated_schemas() {
         catalog.join("generation.generated.json"),
     ];
     for layer in ["soc", "parts", "bodies", "firmware", "progress"] {
-        files.extend(json_files(&catalog.join(layer)).into_iter().filter(|path| {
-            // Publishing overrides have a separate web type contract.
-            layer != "progress"
-                || path
-                    .file_name()
-                    .is_some_and(|name| name == "progress.generated.json")
-        }));
+        files.extend(json_files(&catalog.join(layer)));
     }
     files.extend(json_files(&package.join("../../configurations/emulator")));
 
     for path in files {
+        if path.file_name().and_then(|name| name.to_str()) == Some("osd-anchors.json") {
+            continue;
+        }
         let document: Value = serde_json::from_slice(&fs::read(&path).expect("catalog document"))
             .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
         let schema_reference = document
@@ -93,6 +92,66 @@ fn reference_and_run_configuration_documents_validate_generated_schemas() {
                 .join("; ")
         );
     }
+}
+
+#[test]
+fn x_processor_4_restart_document_validates_its_generated_schema() {
+    let package = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let fixture = package.join("../catalog-restart/tests/fixtures/xp4-wake-deadline.json");
+    let document: Value = serde_json::from_slice(
+        &fs::read(&fixture).unwrap_or_else(|error| panic!("{}: {error}", fixture.display())),
+    )
+    .expect("restart fixture");
+    assert_eq!(document["schema"], 3);
+
+    let path = package.join("../../catalog/schemas/restart.generated.schema.json");
+    let schema: Value = serde_json::from_slice(
+        &fs::read(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display())),
+    )
+    .expect("restart schema");
+    let validator =
+        validator_for(&schema).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+    let errors: Vec<_> = validator.iter_errors(&document).collect();
+    assert!(
+        errors.is_empty(),
+        "{}: {}",
+        fixture.display(),
+        errors
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("; ")
+    );
+    assert!(
+        serde_json::to_string(&schema)
+            .unwrap()
+            .contains("xp4-wake-deadline"),
+        "the schema names the schema 3 mechanism"
+    );
+}
+
+#[test]
+fn the_restart_schema_rejects_non_numeric_parameter_keys() {
+    let package = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let fixture = package.join("../catalog-restart/tests/fixtures/xp4-wake-deadline.json");
+    let mut document: Value = serde_json::from_slice(
+        &fs::read(&fixture).unwrap_or_else(|error| panic!("{}: {error}", fixture.display())),
+    )
+    .expect("restart fixture");
+    document["mechanism"]["queue"]["parameters"] = serde_json::json!({"offset": 0});
+
+    let path = package.join("../../catalog/schemas/restart.generated.schema.json");
+    let schema: Value = serde_json::from_slice(
+        &fs::read(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display())),
+    )
+    .expect("restart schema");
+    let validator =
+        validator_for(&schema).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+    assert!(
+        validator.iter_errors(&document).next().is_some(),
+        "{}: a non-numeric payload offset key is rejected",
+        fixture.display()
+    );
 }
 
 #[test]

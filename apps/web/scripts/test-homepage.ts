@@ -6,7 +6,12 @@ import { chromium, webkit, devices } from 'playwright';
 import { unzipSync, strFromU8 } from 'fflate';
 import { manualPageAt } from '../src/docs/manual-data.ts';
 import { loadRelease } from '../src/patch/release.ts';
-import { loadOtaRelease, sdBootV2Firmware, storeName } from '../src/ota/release.ts';
+import {
+  loadOtaRelease,
+  sdBootV2Firmware,
+  sdBootV2SystemFolder,
+  storeName,
+} from '../src/ota/release.ts';
 import type { FeatureMedia } from '../src/home/feature-media.ts';
 
 const base = process.env.FUJIMOD_WEB_URL || 'http://127.0.0.1:5201/';
@@ -71,7 +76,7 @@ for (const engine of [chromium, webkit]) {
       else assert.ok(cardGeometry.x > sectionGeometry.x);
       assert.equal(
         await page.locator('.release-personal-note time').getAttribute('datetime'),
-        await page.locator('.home-release-notes time').getAttribute('datetime'),
+        await page.locator('.home-release-title time').getAttribute('datetime'),
       );
       assert.ok(
         await page
@@ -81,7 +86,7 @@ for (const engine of [chromium, webkit]) {
       );
       assert.match(await page.locator('.home-sd-card').innerText(), /lives on your SD card/);
       assert.equal(await page.locator('.home-release-notes a[href="/releases"]').count(), 1);
-      const releaseHeading = page.locator('.home-release-notes h2');
+      const releaseHeading = page.locator('.home-release-title');
       const title = await releaseHeading.evaluate((heading) =>
         heading.firstChild?.textContent?.trim(),
       );
@@ -97,9 +102,7 @@ for (const engine of [chromium, webkit]) {
         await page.locator('#workspace .release-notes, #workspace .release-heading').count(),
         0,
       );
-      await page
-        .locator('#workspace button[aria-label="Run unmodified in your browser"]')
-        .waitFor({ state: 'attached' });
+      await page.locator('#workspace .launch-fujimod').waitFor({ state: 'attached' });
       for (const href of await page
         .locator('main .manual-feature-link')
         .evaluateAll((links) => links.map((link) => link.getAttribute('href')!))) {
@@ -174,7 +177,7 @@ for (const engine of [chromium, webkit]) {
 
       const camera = page.locator('.sd-camera input');
       assert.equal(await camera.count(), release.firmwares.length);
-      await camera.first().check();
+      assert.ok(await camera.first().isChecked());
       const recipeGroup = page.getByRole('group', { name: 'Recipes' });
       const recipeToggle = recipeGroup.getByRole('checkbox', { name: /^Recipes/ });
       const recipeList = recipeGroup.locator('.home-recipe-list input');
@@ -185,13 +188,11 @@ for (const engine of [chromium, webkit]) {
       assert.equal((await recipeGroup.locator('small').innerText()).trim(), String(recipes.length));
       assert.ok(await recipeToggle.isChecked());
       assert.equal(await recipeToggle.evaluate((el: HTMLInputElement) => el.indeterminate), false);
-      await recipeGroup.getByText('Choose recipes', { exact: true }).click();
       assert.equal(await recipeList.count(), recipes.length);
       assert.equal(
         await recipeGroup.locator('.home-recipe-list input:checked').count(),
         recipes.length,
       );
-      await recipeGroup.getByText('Choose recipes', { exact: true }).click();
 
       if (engine === chromium && !mobile) {
         for (const [selector, name] of [
@@ -204,7 +205,6 @@ for (const engine of [chromium, webkit]) {
           await page.screenshot({ path: resolve(output, `${name}@2x.png`) });
         }
       }
-      await recipeGroup.getByText('Choose recipes', { exact: true }).click();
       await recipeToggle.uncheck();
       assert.equal(await recipeGroup.locator('.home-recipe-list input:checked').count(), 0);
       await recipeToggle.check();
@@ -214,7 +214,6 @@ for (const engine of [chromium, webkit]) {
       );
       await recipeList.first().uncheck();
       assert.ok(await recipeToggle.evaluate((el: HTMLInputElement) => el.indeterminate));
-      await recipeGroup.getByText('Choose recipes', { exact: true }).click();
 
       for (const selector of [
         '.release-personal-note .manual-feature-link',
@@ -253,7 +252,7 @@ for (const engine of [chromium, webkit]) {
         for (const camera of release.firmwares) {
           const firmware = sdBootV2Firmware(camera.id);
           const manifest = await loadOtaRelease(release.assetBase, firmware);
-          const root = `FUJIMOD/SYSTEM/${firmware}`;
+          const root = `FUJIMOD/SYSTEM/${sdBootV2SystemFolder(firmware)}`;
           const initial = JSON.parse(strFromU8(files[`${root}/A.JSN`]));
           assert.equal(initial.version, manifest.version);
           assert.ok(files[`${root}/STATE.JSN`]);

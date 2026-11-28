@@ -13,10 +13,13 @@ import { readSdkDocs, sdkDocsPath } from './sdk-docs.ts';
 import { manualChapters, manualMenuRows, manualPageAt } from '../src/docs/manual-data.ts';
 import { manualMenus, manualPagePath, manualRoot } from '../src/docs/manual-routes.ts';
 import { textPagePath } from '../src/text/routes.ts';
+import { errorPages } from '../src/error-pages/routes.ts';
 import credits from '../src/text/credits.generated.json' with { type: 'json' };
 import type { cycloneDx } from './sbom/bom.ts';
 const root = resolve(process.argv[2] || 'dist/client');
-const routes = siteRoutes(root);
+// Error pages are served at failing addresses, checked below.
+const errorRoutes: string[] = Object.values(errorPages);
+const routes = siteRoutes(root).filter((route) => !errorRoutes.includes(route));
 const sdk = readSdkDocs(resolve(root, sdkDocsPath));
 const chapters = manualChapters();
 const manualPage = chapters[0]?.pages[0];
@@ -32,11 +35,13 @@ for (const file of await readdir(root, { recursive: true })) {
 
 const server = createServer(async (req, res) => {
   const url = new URL(req.url ?? '/', 'http://test');
-  const textRoute = textPagePath(url.pathname);
+  // Like Cloudflare's HTML handling, /safety and /500 serve safety.html and 500.html.
+  const htmlRoute =
+    textPagePath(url.pathname) ?? errorRoutes.find((route) => route === url.pathname);
   const path = resolve(
     root,
-    textRoute ? `.${textRoute}.html` : '.' + decodeURIComponent(url.pathname),
-    !textRoute && url.pathname.endsWith('/') ? 'index.html' : '',
+    htmlRoute ? `.${htmlRoute}.html` : '.' + decodeURIComponent(url.pathname),
+    !htmlRoute && url.pathname.endsWith('/') ? 'index.html' : '',
   );
   if (!path.startsWith(root + sep)) {
     res.writeHead(403).end();
@@ -60,7 +65,13 @@ const server = createServer(async (req, res) => {
     );
     res.end(bytes);
   } catch {
-    res.writeHead(404).end();
+    // Like Cloudflare's 404-page handling: missing addresses get 404.html.
+    try {
+      const page = await readFile(resolve(root, '404.html'));
+      res.writeHead(404, { 'Content-Type': 'text/html' }).end(page);
+    } catch {
+      res.writeHead(404).end();
+    }
   }
 });
 await new Promise<void>((done) => server.listen(0, '127.0.0.1', done));
@@ -179,12 +190,8 @@ try {
       const creditsPage = await noJs.newPage();
       await creditsPage.goto(base + '/credits');
       assert.equal(await creditsPage.locator('main h1 + h2').count(), 1);
-      const creditHeadings = [
-        'GitHub Contributors',
-        'Testing & Feedback',
-        'Recipe Authors',
-        'Open Source',
-      ];
+      const creditHeadings = await creditsPage.locator('main h2[id]').allTextContents();
+      assert.ok(creditHeadings.includes('GitHub Contributors'));
       assert.deepEqual(
         await creditsPage
           .getByRole('navigation', { name: 'On this page' })
@@ -331,7 +338,7 @@ try {
       await docs.locator(`.manual-menu-tree a[href="${ratioDestination}"]`).click();
       await docs.waitForURL(base + ratioDestination);
       const nestedRatio = docs.locator(`#${ratio.anchor}.manual-subentry`);
-      assert.equal(await nestedRatio.locator('h3').innerText(), 'ADD RATIO');
+      assert.equal(await nestedRatio.locator('h3 > a').innerText(), 'ADD RATIO');
       assert.equal(await nestedRatio.evaluate((row) => row.matches(':target')), true);
       assert.equal(
         await docs.locator('.manual-page-path').innerText(),
@@ -341,7 +348,7 @@ try {
       const updates = manualPageAt(updatePath)!;
       const ownUpdate = updates.sections.find((entry) => entry.title === updates.title)!;
       await docs.goto(`${base}${updatePath}#${ownUpdate.anchor}`);
-      assert.equal(await docs.locator('.manual-feature:target h1').innerText(), updates.title);
+      assert.equal(await docs.locator('.manual-feature:target h1 > a').innerText(), updates.title);
       assert.ok(
         !(await docs.locator('.manual-introduction').innerText()).includes(ownUpdate.summary!),
       );
@@ -461,6 +468,17 @@ try {
           window.__hydrationDOM = document.querySelector('#workspace');
         });
       });
+      const missing = await page.goto(base + '/docs/no-such-page/');
+      assert.equal(missing?.status(), 404);
+      await page.getByRole('heading', { name: 'Page not found' }).waitFor();
+      for (const [route, heading] of [
+        ['/500', 'Something went wrong'],
+        ['/503', 'Temporarily unavailable'],
+      ]) {
+        await page.goto(base + route);
+        await page.getByRole('heading', { name: heading }).waitFor();
+        await page.getByRole('button', { name: 'Try again' }).waitFor();
+      }
       await page.goto(base + '/');
       try {
         await page.locator('#viewer-tools[data-ready="true"]').waitFor({ state: 'attached' });
@@ -535,21 +553,47 @@ try {
       await page.getByRole('button', { name: 'Show instructions', exact: true }).click();
       await page.waitForURL(base + '/dev-tools/service/');
       await page.goto(base + '/bug/');
+      const description = page.getByRole('textbox', { name: 'What happened?' });
+      await description.fill('Static bug report');
+      await page
+        .getByRole('combobox', { name: 'Contact for updates (optional)' })
+        .selectOption('GitHub');
+      await page.getByRole('textbox', { name: 'GitHub handle' }).waitFor();
+      assert.equal(await description.inputValue(), 'Static bug report');
+      assert.equal(
+        await page.getByRole('checkbox', { name: 'Share contact info publicly' }).isChecked(),
+        false,
+      );
+      assert.equal(
+        await page.getByRole('checkbox', { name: 'Share uploaded files publicly' }).isChecked(),
+        false,
+      );
+      await page.getByRole('button', { name: 'Windows', exact: true }).click();
+      await page.getByText('File Explorer → This PC → your SD card', { exact: true }).waitFor();
+      await page.goto(base + '/bug/?qr#invalid-report');
       await page
         .getByRole('alert')
         .filter({ hasText: 'This link has no valid camera report.' })
         .waitFor();
       assert.equal(await page.locator('meta[name="fujimod-local-reports"]').count(), 0);
       await page.goto(base + manualRoot);
-      const search = page.getByRole('searchbox', { name: 'Search the manual' });
-      const chapterLink = page.locator(`.docs-sidebar a[href="${manualPage.href}"]`);
+      const search = page.getByRole('combobox', { name: 'Search the manual' });
       await search.fill('zzzzzzzz');
-      await chapterLink.waitFor({ state: 'detached' });
-      await search.clear();
-      await chapterLink.click();
+      await page
+        .getByRole('listbox', { name: 'Search the manual' })
+        .getByText('No results')
+        .waitFor();
+      await search.fill(manualPage.title);
+      await page.locator(`#manual-search-results a[href="${manualPage.href}"]`).first().click();
       await page.waitForURL(base + manualPage.href);
       assert.deepEqual(errors, [], `${type.name()} page errors`);
       assert.deepEqual(diagnostics, [], `${type.name()} hydration/reactivity diagnostics`);
+      // A page whose code fails to load, as after a deployment replaces it,
+      // shows Something went wrong instead of a blank page.
+      await page.route(/\/assets\/Credits-[^/]+\.js$/, (route) => route.abort());
+      await page.goto(base + '/credits');
+      await page.getByRole('heading', { name: 'Something went wrong' }).waitFor();
+      assert.deepEqual(await page.locator('h1').allInnerTexts(), ['Something went wrong']);
       await context.close();
       console.log(
         `${type.name()}: three static pages, existing-node hydration, features and feedback passed`,

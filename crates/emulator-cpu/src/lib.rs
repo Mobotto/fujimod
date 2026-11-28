@@ -299,10 +299,15 @@ impl FastMmioRead {
     /// Return a fast value for the declared access width in the enabled policy.
     /// Clocked descriptors receive the backend's approximate guest tick.
     pub fn read_at(&self, offset: u64, size: u32, tick: Option<u64>) -> Option<u64> {
-        if !self.enabled.load(Ordering::Acquire)
-            || offset != self.register_offset
-            || size != self.width()
-        {
+        if !self.enabled.load(Ordering::Acquire) {
+            return None;
+        }
+        self.published_at(offset, size, tick)
+    }
+    /// Evaluate the publication after an execution owner has checked its
+    /// interactive policy, access observation and guest clock.
+    pub fn published_at(&self, offset: u64, size: u32, tick: Option<u64>) -> Option<u64> {
+        if offset != self.register_offset || size != self.width() {
             return None;
         }
         match &self.kind {
@@ -409,6 +414,10 @@ pub struct Features {
     pub tighten_instruction_limit: bool,
     pub translation_filter: bool,
     pub block_accounting: bool,
+    /// The block accounting record includes the opt-in Thumb coarse page.
+    pub thumb_block_accounting: bool,
+    /// Thumb precharged blocks publish exact span metadata for recovery.
+    pub thumb_block_recovery: bool,
     pub watched_stores: bool,
     pub backing_observation: bool,
     pub store_pc_control: bool,
@@ -491,11 +500,18 @@ pub enum Hook {
         data: *mut c_void,
     },
 }
+unsafe fn memory_restart_boundary_noop(_: Access, _: u64, _: i32, _: i64, _: *mut c_void) {}
 #[derive(Clone, Copy, Debug)]
 pub enum InstructionDisposition {
     Execute,
+    /// Execute normally, and permit native mode-4 accounting while ITSTATE
+    /// is active. The instruction must be pure register/flag computation.
+    ExecuteItSafe,
     Observe,
     ObserveAndEndBlock,
+    /// Execute the instruction in translated code, then end its translated
+    /// block. Backends without native support must observe and end instead.
+    ExecuteAndEndBlock,
     /// The instruction observer performs the instruction, including a failed
     /// condition's no-op, and leaves the PC at the instruction only to stop
     /// before it. The backend translates no body and ends the block after it.
@@ -516,7 +532,9 @@ pub struct TranslationHooks {
 /// lifetime belong to the runtime. Fields match the published accelerator ABI;
 /// the runtime accesses this record only while execution is stopped/in a hook.
 /// `enabled` selects exact ring accounting (1), coarse interactive accounting
-/// without ring writes (2), or disabled accounting (0).
+/// without ring writes (2), or disabled accounting (0). Thumb coarse mode (3)
+/// is available through [`ThumbBlockAccounting`] when the backend advertises
+/// that capability.
 #[repr(C)]
 pub struct BlockAccounting {
     pub budget: i64,
@@ -525,6 +543,26 @@ pub struct BlockAccounting {
     pub mask: u64,
     pub enabled: u64,
     pub pause_requested: *const AtomicU32,
+}
+/// Optional extension to [`BlockAccounting`] for Thumb coarse accounting.
+/// The nested prefix preserves the existing block accounting layout; backends
+/// expose this larger record only when `Features::thumb_block_accounting` is
+/// true.
+#[repr(C)]
+pub struct ThumbBlockAccounting {
+    pub accounting: BlockAccounting,
+    pub thumb_page: u64,
+}
+/// Optional append-only record for recovering precharged Thumb blocks.
+/// Available only when [`Features::thumb_block_recovery`] is true; a zero
+/// `last_block_bytes` means there is no current recovery record.
+#[repr(C)]
+pub struct ThumbBlockRecoveryAccounting {
+    pub thumb_accounting: ThumbBlockAccounting,
+    pub last_block_start: u64,
+    pub last_block_remaining_budget: i64,
+    pub last_block_bytes: u32,
+    pub last_block_icount: u32,
 }
 /// A checkpoint associated with an owning processor. Durable export carries
 /// data only; `Cpu::import_snapshot` binds that data to a receiving processor.
@@ -544,6 +582,9 @@ pub struct BackingObserver {
     pub bytes: usize,
     pub bitmap: NonNull<AtomicU64>,
     pub page_shift: u32,
+    /// One bit per bitmap word that holds a set bit, when the owner scans
+    /// large bitmaps through it.
+    pub summary: Option<NonNull<AtomicU64>>,
 }
 
 pub trait Cpu {
@@ -565,6 +606,21 @@ pub trait Cpu {
     /// any (a counted backend takes IRQs at block entry and engine aborts).
     fn exception_entries(&self) -> Option<armv7a::Entries> {
         None
+    }
+    /// Set the wired affinity for a backend that implements MPIDR reads.
+    /// The board supplies these reads for backends that use its instruction observer.
+    fn set_armv7a_affinity(&self, _mpidr: u32) -> Result<(), String> {
+        Ok(())
+    }
+    /// Exit before every ARM-state LDREX/STREX (all widths) and CLREX, so the
+    /// board performs them against its cluster-wide exclusive monitor (exact
+    /// execution), or run them natively (`false`).
+    fn set_armv7a_owner_exclusives(&self, _on: bool) -> Result<(), String> {
+        Err("backend does not exit before ARMv7-A exclusives".into())
+    }
+    /// Select the board's MPIDR execution path before a scheduler run.
+    fn select_armv7a_affinity_policy(&self, _policy: ExecutionPolicy) -> Result<(), String> {
+        Ok(())
     }
     /// Configure instruction-proven loops; statistics remain observational.
     fn set_loop_mode(&self, mode: loops::LoopMode) -> Result<(), String> {
@@ -589,6 +645,20 @@ pub trait Cpu {
                 Err("processor backend does not support interactive execution policy".into())
             }
         }
+    }
+    /// How many hooks are installed on this processor, when the backend
+    /// installs each one natively. An owner uses it to see observers it did
+    /// not install itself.
+    fn hook_count(&self) -> Option<usize> {
+        None
+    }
+    /// Host address of the external backing this processor maps at `address`,
+    /// when one mapping covers all `bytes`. Reads through it see what the
+    /// processor's own memory reads see. The pointer stays valid until the
+    /// processor's memory maps change; the owner serializes its use with
+    /// execution. Backends that cannot name it return None.
+    fn backing_pointer(&self, _address: u64, _bytes: usize) -> Option<NonNull<u8>> {
+        None
     }
     /// External mutable backing covered by a whole-board keyframe. Private
     /// memory retained by the processor snapshot is excluded. Unknown owners
@@ -810,6 +880,12 @@ pub trait Cpu {
     fn set_interrupt(&self, _line: Interrupt, _asserted: bool) -> Result<(), String> {
         Err("this backend does not expose architectural interrupt inputs".into())
     }
+    /// Stop each run before the first block entered after the processor
+    /// enters or leaves EL3, ahead of interrupt delivery, so the owner can
+    /// update inputs that depend on the processor's Security state.
+    fn stop_on_el3_transitions(&self) -> Result<(), String> {
+        Err("this backend cannot stop on EL3 transitions".into())
+    }
     /// `previous` permits sharing immutable private-memory pages between
     /// keyframes. It must belong to this CPU; backends without private RAM
     /// may ignore it. Physical board RAM is captured by the execution owner.
@@ -825,6 +901,20 @@ pub trait Cpu {
     /// is destroyed; callbacks must not unwind and must obey the owner's
     /// bounded reentrancy rules.
     unsafe fn install_hook(&self, hook: Hook) -> Result<HookId, String>;
+    /// Install a mapped memory boundary that ends translated blocks before
+    /// the selected accesses. Backends with native restart-only hooks can
+    /// avoid a host callback; other backends use an inert memory hook.
+    fn install_memory_restart_boundary(&self, range: HookRange) -> Result<HookId, String> {
+        unsafe {
+            self.install_hook(Hook::Memory {
+                callback: memory_restart_boundary_noop,
+                data: std::ptr::null_mut(),
+                read: true,
+                write: true,
+                range,
+            })
+        }
+    }
     fn remove_hook(&self, hook: HookId) -> Result<(), String>;
     /// Install one observer group without running the processor between hooks.
     /// On failure, remove the observers already installed by this call.
@@ -857,6 +947,16 @@ pub trait Cpu {
     fn retry_block(&self, instructions: u32) -> Result<(), String>;
     fn request_restart(&self) -> Result<(), String>;
     fn accounting(&self) -> Option<NonNull<BlockAccounting>>;
+    /// Returns the extended accounting record only when the backend reports
+    /// `thumb_block_accounting`.
+    fn thumb_accounting(&self) -> Option<NonNull<ThumbBlockAccounting>> {
+        None
+    }
+    /// Returns the recovery extension only when the backend reports
+    /// `thumb_block_recovery`.
+    fn thumb_recovery_accounting(&self) -> Option<NonNull<ThumbBlockRecoveryAccounting>> {
+        None
+    }
     /// # Safety
     /// The bitmap is writable and covers every backing page; both buffers
     /// outlive observation and are accessed only under the owner's CPU rules.

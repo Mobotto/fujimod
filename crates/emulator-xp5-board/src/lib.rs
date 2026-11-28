@@ -2,5 +2,8 @@
 pub mod board;
 pub mod boot;
 pub mod definition;
+pub mod keys;
 pub mod ladder_controls;
+pub mod ladders;
+pub mod panel;
 pub mod session;

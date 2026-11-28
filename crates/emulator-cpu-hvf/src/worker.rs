@@ -11,34 +11,102 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 mod portable;
 
+/// Two loaded registers, optional base writeback, and the next PC.
+pub type MmioUpdates = arrayvec::ArrayVec<(Register, u64), 4>;
+
 pub enum Op {
     Read(Register),
     Write(Register, Vec<u8>),
     Translate(u64, Access),
     Snapshot,
-    Restore(Registers),
+    Restore(Box<Registers>),
     Interrupt(Interrupt, bool),
-    Run(Run, ExecutionPolicy, bool, mpsc::Sender<Event>),
+    Run(Run, ExecutionPolicy, bool),
     RunToNativeExit,
     Resume(bool),
+    /// Resume an ordered synchronous run without waiting for a separate ack.
+    RunResume(bool),
+    /// Retire a parked guest MMIO access: write these registers (loaded
+    /// values, base writeback and the next PC), then continue the run.
+    CompleteMmio(MmioUpdates),
+    /// Complete MMIO in an ordered synchronous run; failures reach Event::Done.
+    RunCompleteMmio(MmioUpdates),
+    /// Device-published reads this vCPU may serve without its owner.
+    FastWindows(Vec<FastWindow>),
     Shutdown,
+}
+/// One readable MMIO window with device-published reads. `offset` maps a
+/// physical address to the callback offset space, as in the owner's window.
+#[derive(Clone)]
+pub struct FastWindow {
+    pub base: u64,
+    pub end: u64,
+    pub offset: u64,
+    pub reads: Arc<[FastMmioRead]>,
+}
+/// One decoded transfer of a trapped load/store, translated on the vCPU
+/// thread. `ram` marks a transfer that touches mapped RAM; the owner then
+/// returns the trap to the framework as before.
+pub struct MmioTransfer {
+    pub physical: u64,
+    pub size: u8,
+    pub register: u8,
+    pub signed: bool,
+    pub wide: bool,
+    pub ram: bool,
+    /// The store data register's value; zero for loads and XZR.
+    pub store: u64,
+}
+/// A data abort decoded where the vCPU lives. `transfers` holds every
+/// transfer prepared in order; `failure` is the error that stopped
+/// preparation after them (fetch, decode, translation or register read).
+pub struct MmioAccess {
+    pub pc: u64,
+    pub load: bool,
+    pub simd: bool,
+    pub transfers: arrayvec::ArrayVec<MmioTransfer, 2>,
+    pub writeback: Option<(u8, u64)>,
+    pub failure: Option<ExecutionError>,
+    /// A data cache clean by address (`arm64::is_data_cache_clean_by_va`); it has no
+    /// transfers.
+    pub cache_clean: bool,
+}
+impl MmioTransfer {
+    /// The architectural register value of a loaded device word.
+    pub fn loaded(&self, raw: u64) -> u64 {
+        let bits = u32::from(self.size) * 8;
+        let mut value = raw & (u64::MAX >> (64 - bits));
+        if self.signed {
+            let shift = 64 - bits;
+            value = ((value << shift) as i64 >> shift) as u64;
+        }
+        if !self.wide {
+            value &= u32::MAX as u64;
+        }
+        value
+    }
+}
+pub fn base_register(r: u8) -> Register {
+    if r == 31 {
+        Register::Sp
+    } else {
+        Register::X(r)
+    }
 }
 pub enum Value {
     Empty,
     Bytes(Vec<u8>),
     Address(u64),
-    Registers(Registers),
-    Exit(Result<Exit, ExecutionError>),
+    Registers(Box<Registers>),
     NativeExit(NativeExit),
-}
-pub struct Command {
-    pub op: Op,
-    pub reply: mpsc::Sender<Result<Value, String>>,
 }
 pub enum Event {
     Before(u64),
-    Trap(Trap),
-    Done,
+    /// Any other architectural trap; the worker returns it from the run.
+    Trap,
+    /// A data abort with its instruction already decoded by the worker.
+    Mmio(Trap, MmioAccess),
+    Done(Result<Exit, ExecutionError>),
 }
 #[derive(Clone)]
 pub struct Registers {
@@ -55,6 +123,7 @@ const SYSTEM: &[u16] = &[
     0xc3a0, 0xc510, 0xc518, 0xc600, 0xc681, 0xc684, 0xc708, 0xd000, 0xde82, 0xde83, 0xe208,
 ];
 pub struct Shared {
+    pub(super) execution_counters: Option<ExecutionCounters>,
     pub stop: AtomicBool,
     pub native_active: AtomicBool,
     pub deadline: AtomicBool,
@@ -70,11 +139,72 @@ pub struct Shared {
     pub budget_shutdown: AtomicBool,
     pub budget_timer_kqueue: AtomicI32,
     pub budget_lock: Mutex<()>,
+    /// The owner's guest-clock anchor for the next run. Interactive runs
+    /// evaluate clocked device reads at anchor + executed time.
+    pub guest_clock: Mutex<Option<Clock>>,
+    /// PC and PSTATE as the worker hands control to its owner: before each
+    /// event, run completion and command reply. They stay exact until the
+    /// owner lets the vCPU execute again, so the owner reads them without a
+    /// worker round trip. `parked_valid` is false when publishing failed.
+    pub parked_pc: AtomicU64,
+    pub parked_pstate: AtomicU64,
+    pub parked_valid: AtomicBool,
     run_wakeup: Mutex<Option<RunWakeup>>,
+}
+pub(super) struct ExecutionCounters {
+    exit_reasons: [AtomicU64; 4],
+    exception_classes: [AtomicU64; 64],
+    elapsed_ns: AtomicU64,
+}
+macro_rules! exception_class_counter_names {
+    ($($ec:literal),+ $(,)?) => {
+        [$(concat!("hv_vcpu_run_exit_reason_1_esr_ec_", stringify!($ec))),+]
+    };
+}
+pub(super) const EXCEPTION_CLASS_COUNTER_NAMES: [&str; 64] = exception_class_counter_names![
+    0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,
+    0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f,
+    0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2a, 0x2b, 0x2c, 0x2d, 0x2e, 0x2f,
+    0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3a, 0x3b, 0x3c, 0x3d, 0x3e, 0x3f,
+];
+impl Default for ExecutionCounters {
+    fn default() -> Self {
+        Self {
+            exit_reasons: std::array::from_fn(|_| AtomicU64::new(0)),
+            exception_classes: std::array::from_fn(|_| AtomicU64::new(0)),
+            elapsed_ns: AtomicU64::new(0),
+        }
+    }
+}
+impl ExecutionCounters {
+    fn record_exit(&self, reason: u32, exception_class: Option<u8>) {
+        let index = match reason {
+            0 => 0,
+            1 => 1,
+            2 => 2,
+            _ => 3,
+        };
+        self.exit_reasons[index].fetch_add(1, Ordering::Relaxed);
+        if let Some(ec) = exception_class {
+            self.exception_classes[usize::from(ec)].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    pub(super) fn exit_reason(&self, index: usize) -> u64 {
+        self.exit_reasons[index].load(Ordering::Relaxed)
+    }
+    pub(super) fn exception_class(&self, ec: usize) -> u64 {
+        self.exception_classes[ec].load(Ordering::Relaxed)
+    }
+    pub(super) fn elapsed_ns(&self) -> u64 {
+        self.elapsed_ns.load(Ordering::Relaxed)
+    }
 }
 impl Default for Shared {
     fn default() -> Self {
         Self {
+            execution_counters: std::env::var_os("FUJIMOD_EXECUTION_COUNTERS")
+                .is_some()
+                .then(ExecutionCounters::default),
             stop: AtomicBool::new(false),
             native_active: AtomicBool::new(false),
             deadline: AtomicBool::new(false),
@@ -88,6 +218,10 @@ impl Default for Shared {
             budget_shutdown: AtomicBool::new(false),
             budget_timer_kqueue: AtomicI32::new(-1),
             budget_lock: Mutex::new(()),
+            guest_clock: Mutex::new(None),
+            parked_pc: AtomicU64::new(0),
+            parked_pstate: AtomicU64::new(0),
+            parked_valid: AtomicBool::new(false),
             run_wakeup: Mutex::new(None),
         }
     }
@@ -211,16 +345,15 @@ impl BudgetRun {
 
 impl Drop for BudgetRun {
     fn drop(&mut self) {
-        {
-            let _guard = self
-                .0
-                .budget_lock
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            self.0.budget_active.store(false, Ordering::Release);
-            self.0.budget_generation.fetch_add(1, Ordering::AcqRel);
-        }
-        let _ = self.0.notify_budget_change();
+        let _guard = self
+            .0
+            .budget_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // An expiry for this generation is now harmless. The next run or
+        // shutdown wakes the timer to replace or remove any pending event.
+        self.0.budget_active.store(false, Ordering::Release);
+        self.0.budget_generation.fetch_add(1, Ordering::AcqRel);
     }
 }
 
@@ -427,6 +560,10 @@ fn submit_kqueue_change(queue: i32, event: &ffi::Kevent) -> Result<(), String> {
 
 const BUDGET_USER_IDENT: u64 = 0;
 
+fn mach_nanoseconds(ticks: u64, timebase: ffi::MachTimebaseInfo) -> u64 {
+    let ns = u128::from(ticks) * u128::from(timebase.numer) / u128::from(timebase.denom);
+    ns.min(u128::from(u64::MAX)) as u64
+}
 fn mach_deadline(start: u64, limit_ns: u64, timebase: ffi::MachTimebaseInfo) -> u64 {
     let numerator = u128::from(limit_ns) * u128::from(timebase.denom);
     let ticks = numerator.div_ceil(u128::from(timebase.numer));
@@ -439,9 +576,21 @@ struct Processor {
     vm: Arc<Machine>,
     shared: Arc<Shared>,
     interrupts: [bool; 2],
+    fast_windows: Vec<FastWindow>,
+    timebase: ffi::MachTimebaseInfo,
+    reply: mpsc::SyncSender<Result<Value, String>>,
 }
 impl Processor {
-    fn create(vm: Arc<Machine>, shared: Arc<Shared>) -> Result<Self, String> {
+    fn create(
+        vm: Arc<Machine>,
+        shared: Arc<Shared>,
+        reply: mpsc::SyncSender<Result<Value, String>>,
+    ) -> Result<Self, String> {
+        let mut timebase = ffi::MachTimebaseInfo::default();
+        let result = unsafe { ffi::mach_timebase_info(&mut timebase) };
+        if result != 0 || timebase.numer == 0 || timebase.denom == 0 {
+            return Err(format!("read Mach timebase: {result}"));
+        }
         let mut cpu = 0;
         let mut exit = std::ptr::null();
         unsafe {
@@ -471,6 +620,9 @@ impl Processor {
             vm,
             shared,
             interrupts: [false; 2],
+            fast_windows: Vec::new(),
+            timebase,
+            reply,
         };
         unsafe {
             ffi::check(
@@ -519,6 +671,27 @@ impl Processor {
             )
         }
     }
+    #[inline]
+    fn run_vcpu(&self, operation: &'static str) -> Result<(), String> {
+        let Some(counters) = self.shared.execution_counters.as_ref() else {
+            return unsafe { ffi::check(ffi::hv_vcpu_run(self.cpu), operation) };
+        };
+
+        // This interval brackets only hv_vcpu_run, including time spent executing guest code.
+        let started = Instant::now();
+        let result = unsafe { ffi::hv_vcpu_run(self.cpu) };
+        let elapsed_ns = started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+        counters.elapsed_ns.fetch_add(elapsed_ns, Ordering::Relaxed);
+        ffi::check(result, operation)?;
+        let reason = unsafe { (*self.exit).reason };
+        let exception_class = if reason == 1 {
+            Some(((unsafe { (*self.exit).exception.syndrome } >> 26) & 0x3f) as u8)
+        } else {
+            None
+        };
+        counters.record_exit(reason, exception_class);
+        Ok(())
+    }
     fn sp(&self) -> Result<u16, String> {
         Ok(if self.reg(ffi::PSTATE)? & 1 == 0 {
             ffi::SP0
@@ -546,6 +719,20 @@ impl Processor {
             || (r.crn == 2 && r.op1 == 3 && r.crm == 4 && r.op2 <= 1)
             || id == 0xc230
             || (r.op0 == 3 && r.op1 == 0 && r.crn == 12 && (8..=15).contains(&r.crm))
+    }
+    /// Publish the PC and PSTATE the owner may read while this vCPU waits.
+    fn publish_parked(&self) {
+        let pc = self.reg(ffi::PC);
+        let pstate = self.reg(ffi::PSTATE);
+        if let (Ok(pc), Ok(pstate)) = (pc, pstate) {
+            self.shared.parked_pc.store(pc, Ordering::Relaxed);
+            self.shared
+                .parked_pstate
+                .store(pstate & !(1 << 21), Ordering::Relaxed);
+            self.shared.parked_valid.store(true, Ordering::Release);
+        } else {
+            self.shared.parked_valid.store(false, Ordering::Release);
+        }
     }
     fn read(&self, r: Register) -> Result<Vec<u8>, String> {
         if let Some(id) = Self::id(r) {
@@ -625,11 +812,19 @@ impl Processor {
         }
     }
     fn translation(&self) -> Result<TranslationState, String> {
+        let sctlr = self.sys(ffi::SCTLR)?;
+        let (tcr, ttbr0, ttbr1) = if sctlr & 1 != 0 {
+            (self.sys(ffi::TCR)?, self.sys(0xc100)?, self.sys(0xc101)?)
+        } else {
+            // With the MMU disabled, walk() checks the exception level and
+            // returns the input address before consulting any table register.
+            (0, 0, 0)
+        };
         Ok(TranslationState {
-            sctlr: self.sys(ffi::SCTLR)?,
-            tcr: self.sys(ffi::TCR)?,
-            ttbr0: self.sys(0xc100)?,
-            ttbr1: self.sys(0xc101)?,
+            sctlr,
+            tcr,
+            ttbr0,
+            ttbr1,
             pstate: self.reg(ffi::PSTATE)?,
         })
     }
@@ -790,6 +985,9 @@ impl Processor {
         Ok(())
     }
     fn deliver_interrupt(&self) -> Result<(), String> {
+        if self.interrupts == [false; 2] {
+            return Ok(());
+        }
         let pstate = self.reg(ffi::PSTATE)? & !(1 << 21);
         let fiq = self.interrupts[1] && pstate & (1 << 6) == 0;
         let irq = self.interrupts[0] && pstate & (1 << 7) == 0;
@@ -814,23 +1012,42 @@ impl Processor {
         self.set_reg(ffi::PC, self.sys(0xc600)?.wrapping_add(offset))?;
         self.set_reg(ffi::PSTATE, (pstate & 0xf0000000) | 0x3c5)
     }
-    fn paused(&mut self, commands: &mpsc::Receiver<Command>) -> Result<bool, String> {
+    fn paused(&mut self, commands: &mpsc::Receiver<Op>) -> Result<bool, String> {
         loop {
-            let c = commands
+            let op = commands
                 .recv()
                 .map_err(|_| "HVF owner disconnected in callback")?;
-            if let Op::Resume(handled) = c.op {
-                let _ = c.reply.send(Ok(Value::Empty));
+            if let Op::Resume(handled) = op {
+                let _ = self.reply.send(Ok(Value::Empty));
                 return Ok(handled);
             }
-            if matches!(c.op, Op::Run(..) | Op::Shutdown) {
-                let _ = c
-                    .reply
-                    .send(Err("cannot run/destroy a CPU inside its callback".into()));
-            } else {
-                let result = self.execute(c.op);
-                let _ = c.reply.send(result);
+            if let Op::RunResume(handled) = op {
+                return Ok(handled);
             }
+            if let Op::CompleteMmio(updates) = op {
+                let result = updates
+                    .iter()
+                    .try_for_each(|&(register, value)| self.write(register, &value.to_le_bytes()));
+                let _ = self.reply.send(result.clone().map(|()| Value::Empty));
+                result?;
+                return Ok(true);
+            }
+            if let Op::RunCompleteMmio(updates) = op {
+                updates.iter().try_for_each(|&(register, value)| {
+                    self.write(register, &value.to_le_bytes())
+                })?;
+                return Ok(true);
+            }
+            if matches!(op, Op::Run(..)) {
+                return Err("cannot run a CPU inside its callback".into());
+            }
+            let result = if matches!(op, Op::Shutdown) {
+                Err("cannot destroy a CPU inside its callback".into())
+            } else {
+                self.execute(op)
+            };
+            self.publish_parked();
+            let _ = self.reply.send(result);
         }
     }
     fn run(
@@ -838,8 +1055,8 @@ impl Processor {
         request: Run,
         policy: ExecutionPolicy,
         observe: bool,
-        events: &mpsc::Sender<Event>,
-        commands: &mpsc::Receiver<Command>,
+        events: &mpsc::SyncSender<Event>,
+        commands: &mpsc::Receiver<Op>,
     ) -> Result<Exit, ExecutionError> {
         match policy {
             ExecutionPolicy::Exact => {
@@ -850,12 +1067,143 @@ impl Processor {
             ExecutionPolicy::Interactive => self.run_interactive(request, events, commands),
         }
     }
+    /// Decode a data abort's instruction where the vCPU state lives, so the
+    /// owner receives one event instead of fetching, decoding and
+    /// translating through register RPCs.
+    fn prepare_mmio(&self) -> MmioAccess {
+        let mut access = MmioAccess {
+            pc: 0,
+            load: false,
+            simd: false,
+            transfers: arrayvec::ArrayVec::new(),
+            writeback: None,
+            failure: None,
+            cache_clean: false,
+        };
+        let result = (|| -> Result<(), ExecutionError> {
+            let pc = self.reg(ffi::PC)?;
+            access.pc = pc;
+            let mut word = [0; 4];
+            // The vCPU is stopped throughout this decode. The instruction
+            // and its data operands share translation controls, while each
+            // address walk reads its own descriptors and checks permissions.
+            let translation = self.translation()?;
+            let pa = translation.translate(pc, Access::Fetch, |a| self.table_word(a))?;
+            self.vm.read(pa, &mut word)?;
+            self.vm.check_access(pa, 4, 4)?;
+            let word = u32::from_le_bytes(word);
+            if arm64::is_data_cache_clean_by_va(word) {
+                access.cache_clean = true;
+                return Ok(());
+            }
+            let decoded = arm64::decode_load_store(word, pc, |r| {
+                if r == 31 {
+                    self.sys(self.sp()?)
+                } else {
+                    self.reg(r as u32)
+                }
+            })
+            .map_err(ExecutionError::InvalidInstruction)?;
+            access.load = decoded.load;
+            access.simd = decoded.simd;
+            access.writeback = decoded.writeback;
+            let kind = if decoded.load {
+                Access::Read
+            } else {
+                Access::Write
+            };
+            for t in decoded.transfers {
+                let physical = translation.translate(t.address, kind, |a| self.table_word(a))?;
+                let ram = self
+                    .vm
+                    .overlaps(physical, physical.saturating_add(t.size as u64))?;
+                let store = if decoded.load || decoded.simd || ram || t.register == 31 {
+                    0
+                } else {
+                    self.reg(t.register as u32)?
+                };
+                access.transfers.push(MmioTransfer {
+                    physical,
+                    size: t.size,
+                    register: t.register,
+                    signed: t.signed,
+                    wide: t.wide,
+                    ram,
+                    store,
+                });
+                if ram {
+                    break;
+                }
+            }
+            Ok(())
+        })();
+        access.failure = result.err();
+        access
+    }
+    /// Serve a single scalar device load from a published read in an
+    /// interactive run, at this core's guest clock. Anything else, including
+    /// a declined read, stays an owner callback.
+    fn fast_mmio(
+        &self,
+        trap: &Trap,
+        access: &MmioAccess,
+        tick: Option<u64>,
+    ) -> Result<bool, ExecutionError> {
+        let [t] = access.transfers.as_slice() else {
+            return Ok(false);
+        };
+        if access.failure.is_some()
+            || !access.load
+            || access.simd
+            || t.ram
+            || t.size > 8
+            || t.physical != trap.physical_address
+        {
+            return Ok(false);
+        }
+        let Some(end) = t.physical.checked_add(u64::from(t.size)) else {
+            return Ok(false);
+        };
+        let at = self.fast_windows.partition_point(|w| w.base <= t.physical);
+        let Some(window) = at
+            .checked_sub(1)
+            .map(|i| &self.fast_windows[i])
+            .filter(|w| end <= w.end)
+        else {
+            return Ok(false);
+        };
+        let offset = window.offset + t.physical - window.base;
+        let Some(raw) = window
+            .reads
+            .iter()
+            .find_map(|read| read.read_at(offset, u32::from(t.size), tick))
+        else {
+            return Ok(false);
+        };
+        if t.register != 31 {
+            self.set_reg(u32::from(t.register), t.loaded(raw))?;
+        }
+        if let Some((r, v)) = access.writeback {
+            self.write(base_register(r), &v.to_le_bytes())?;
+        }
+        self.set_reg(ffi::PC, access.pc.wrapping_add(4))?;
+        Ok(true)
+    }
+    /// Report an architectural trap; data aborts carry their decoded access.
+    fn trap_event(&self, trap: Trap) -> Event {
+        if matches!(trap.syndrome >> 26, 0x24 | 0x25) {
+            Event::Mmio(trap, self.prepare_mmio())
+        } else {
+            Event::Trap
+        }
+    }
     fn send_event(
         &self,
-        events: &mpsc::Sender<Event>,
+        events: &mpsc::SyncSender<Event>,
         event: Event,
         disconnected: &'static str,
     ) -> Result<(), ExecutionError> {
+        self.publish_parked();
         events
             .send(event)
             .map_err(|_| ExecutionError::Backend(disconnected.into()))?;
@@ -866,8 +1214,8 @@ impl Processor {
         &mut self,
         request: Run,
         observe: bool,
-        events: &mpsc::Sender<Event>,
-        commands: &mpsc::Receiver<Command>,
+        events: &mpsc::SyncSender<Event>,
+        commands: &mpsc::Receiver<Op>,
     ) -> Result<Exit, ExecutionError> {
         self.shared.progress.store(0, Ordering::Relaxed);
         self.shared.measured.store(true, Ordering::Relaxed);
@@ -970,7 +1318,7 @@ impl Processor {
                         virtual_address: 0,
                         physical_address: 0,
                     };
-                    self.send_event(events, Event::Trap(trap), "HVF trap owner disconnected")?;
+                    self.send_event(events, Event::Trap, "HVF trap owner disconnected")?;
                     if !self.paused(commands)? {
                         return Ok(Exit::Trap(trap));
                     }
@@ -981,9 +1329,7 @@ impl Processor {
             let exit = loop {
                 let pstate = self.reg(ffi::PSTATE)?;
                 self.set_reg(ffi::PSTATE, pstate | (1 << 21))?;
-                unsafe {
-                    ffi::check(ffi::hv_vcpu_run(self.cpu), "run")?;
-                }
+                self.run_vcpu("run")?;
                 self.set_reg(ffi::PSTATE, self.reg(ffi::PSTATE)? & !(1 << 21))?;
                 let exit = unsafe { *self.exit };
                 // The SDK latches cancellation issued while stopped for the
@@ -1011,7 +1357,8 @@ impl Processor {
                         virtual_address: exit.exception.virtual_address,
                         physical_address: exit.exception.physical_address,
                     };
-                    self.send_event(events, Event::Trap(trap), "HVF trap owner disconnected")?;
+                    let event = self.trap_event(trap);
+                    self.send_event(events, event, "HVF trap owner disconnected")?;
                     if !self.paused(commands)? {
                         return Ok(Exit::Trap(trap));
                     }
@@ -1026,10 +1373,13 @@ impl Processor {
         }
         Ok(Exit::Stopped)
     }
-    /// Guest time this run has executed, from the hypervisor's per-vCPU
-    /// execution clock. Wall time the thread spends preempted or paused for an
-    /// owner callback is not guest work: charging it lets a core the host did
-    /// not schedule advance a whole barrier round past its peers.
+    /// Guest time this run has executed in nanoseconds, from the
+    /// hypervisor's per-vCPU execution clock. Wall time the thread spends
+    /// preempted or paused for an owner callback is not guest work: charging
+    /// it lets a core the host did not schedule advance a whole barrier round
+    /// past its peers. The arm64 SDK (`hv_vcpu.h`) reports this clock in
+    /// mach_absolute_time units, 125/3 ns each on Apple silicon, not in
+    /// nanoseconds.
     fn exec_time(&self) -> Result<u64, ExecutionError> {
         let mut time = 0;
         unsafe {
@@ -1038,7 +1388,7 @@ impl Processor {
                 "read execution time",
             )?;
         }
-        Ok(time)
+        Ok(mach_nanoseconds(time, self.timebase))
     }
     fn update_interactive_progress(&self, started: u64) -> Result<u64, ExecutionError> {
         let progress = self.exec_time()?.saturating_sub(started);
@@ -1048,8 +1398,7 @@ impl Processor {
     /// Stop at the execution budget. A wall timer that fired while the thread
     /// was not running only interrupts the vCPU; the worker re-arms it for the
     /// budget that execution has not consumed yet.
-    fn interactive_budget_spent(&self, started: u64) -> Result<bool, ExecutionError> {
-        let progress = self.update_interactive_progress(started)?;
+    fn interactive_budget_spent(&self, progress: u64) -> Result<bool, ExecutionError> {
         let limit = self.shared.limit.load(Ordering::Acquire);
         if progress >= limit {
             return Ok(true);
@@ -1076,11 +1425,22 @@ impl Processor {
         }
         Ok(false)
     }
+    fn disable_single_step(&self) -> Result<(), String> {
+        let mdscr = self.sys(ffi::MDSCR)?;
+        if mdscr & 1 != 0 {
+            self.set_sys(ffi::MDSCR, mdscr & !1)?;
+        }
+        let pstate = self.reg(ffi::PSTATE)?;
+        if pstate & (1 << 21) != 0 {
+            self.set_reg(ffi::PSTATE, pstate & !(1 << 21))?;
+        }
+        Ok(())
+    }
     fn run_interactive(
         &mut self,
         request: Run,
-        events: &mpsc::Sender<Event>,
-        commands: &mpsc::Receiver<Command>,
+        events: &mpsc::SyncSender<Event>,
+        commands: &mpsc::Receiver<Op>,
     ) -> Result<Exit, ExecutionError> {
         self.shared.progress.store(0, Ordering::Relaxed);
         self.shared.measured.store(true, Ordering::Relaxed);
@@ -1094,45 +1454,48 @@ impl Processor {
         }
         self.set_reg(ffi::PC, request.begin)?;
         self.deliver_interrupt()?;
-        if request.until == Some(self.reg(ffi::PC)?) {
+        if let Some(until) = request.until
+            && self.reg(ffi::PC)? == until
+        {
             return Ok(Exit::Stopped);
         }
         let limit = request.instructions.map(|n| n as u64).unwrap_or(u64::MAX);
         self.shared.limit.store(limit, Ordering::Release);
 
         let started = self.exec_time()?;
+        // Cumulative vCPU execution time changes only across a native run.
+        let mut progress = 0;
+        let clock = *self
+            .shared
+            .guest_clock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _budget = BudgetRun::start(self.shared.clone()).map_err(ExecutionError::Backend)?;
-        let mdscr = self.sys(ffi::MDSCR)?;
-        self.set_sys(ffi::MDSCR, mdscr & !1)?;
-        let pstate = self.reg(ffi::PSTATE)?;
-        self.set_reg(ffi::PSTATE, pstate & !(1 << 21))?;
+        self.disable_single_step()?;
         loop {
             if self.shared.stop.load(Ordering::Acquire) {
                 return Ok(Exit::Stopped);
             }
-            if self.interactive_budget_spent(started)? {
+            if self.interactive_budget_spent(progress)? {
                 return Ok(Exit::Stopped);
             }
 
             self.deliver_interrupt()?;
-            let pstate = self.reg(ffi::PSTATE)?;
-            self.set_reg(ffi::PSTATE, pstate & !(1 << 21))?;
-            let mdscr = self.sys(ffi::MDSCR)?;
-            self.set_sys(ffi::MDSCR, mdscr & !1)?;
+            self.disable_single_step()?;
             self.shared.native_active.store(true, Ordering::Release);
             if self.shared.stop.load(Ordering::Acquire) {
                 self.shared.native_active.store(false, Ordering::Release);
-                self.update_interactive_progress(started)?;
                 return Ok(Exit::Stopped);
             }
-            let run_result = unsafe { ffi::check(ffi::hv_vcpu_run(self.cpu), "run") };
+            let run_result = self.run_vcpu("run");
             self.shared.native_active.store(false, Ordering::Release);
             run_result?;
+            progress = self.update_interactive_progress(started)?;
             let exit = unsafe { *self.exit };
             if self.shared.stop.load(Ordering::Acquire) {
                 return Ok(Exit::Stopped);
             }
-            if self.interactive_budget_spent(started)? {
+            if self.interactive_budget_spent(progress)? {
                 return Ok(Exit::Stopped);
             }
             match exit.reason {
@@ -1155,9 +1518,17 @@ impl Processor {
                         virtual_address: exit.exception.virtual_address,
                         physical_address: exit.exception.physical_address,
                     };
-                    self.send_event(events, Event::Trap(trap), "HVF trap owner disconnected")?;
+                    let event = self.trap_event(trap);
+                    if let Event::Mmio(_, access) = &event {
+                        let tick = clock
+                            .and_then(|clock| clock.after(progress).ok())
+                            .map(|clock| clock.now);
+                        if self.fast_mmio(&trap, access, tick)? {
+                            continue;
+                        }
+                    }
+                    self.send_event(events, event, "HVF trap owner disconnected")?;
                     let handled = self.paused(commands)?;
-                    self.update_interactive_progress(started);
                     if !handled {
                         return Ok(Exit::Trap(trap));
                     }
@@ -1172,14 +1543,11 @@ impl Processor {
         }
     }
     fn run_to_native_exit(&self) -> Result<NativeExit, String> {
-        let mdscr = self.sys(ffi::MDSCR)?;
-        self.set_sys(ffi::MDSCR, mdscr & !1)?;
-        let pstate = self.reg(ffi::PSTATE)?;
-        self.set_reg(ffi::PSTATE, pstate & !(1 << 21))?;
+        self.disable_single_step()?;
         if self.shared.stop.load(Ordering::Acquire) {
             return Ok(NativeExit::Canceled);
         }
-        unsafe { ffi::check(ffi::hv_vcpu_run(self.cpu), "run diagnostic")? };
+        self.run_vcpu("run diagnostic")?;
         let exit = unsafe { *self.exit };
         match exit.reason {
             0 => Ok(NativeExit::Canceled),
@@ -1201,13 +1569,17 @@ impl Processor {
             }
             Op::Translate(a, k) => Ok(Value::Address(self.translate(a, k)?)),
             Op::RunToNativeExit => Ok(Value::NativeExit(self.run_to_native_exit()?)),
-            Op::Snapshot => Ok(Value::Registers(self.snapshot()?)),
+            Op::Snapshot => Ok(Value::Registers(Box::new(self.snapshot()?))),
             Op::Restore(s) => {
-                self.restore(s)?;
+                self.restore(*s)?;
                 Ok(Value::Empty)
             }
             Op::Interrupt(line, level) => {
                 self.interrupts[usize::from(line == Interrupt::Fiq)] = level;
+                Ok(Value::Empty)
+            }
+            Op::FastWindows(windows) => {
+                self.fast_windows = windows;
                 Ok(Value::Empty)
             }
             _ => Err("invalid HVF command in this state".into()),
@@ -1229,10 +1601,12 @@ impl Drop for Processor {
 pub fn serve(
     vm: Arc<Machine>,
     shared: Arc<Shared>,
-    commands: mpsc::Receiver<Command>,
+    commands: mpsc::Receiver<Op>,
+    reply: mpsc::SyncSender<Result<Value, String>>,
+    events: mpsc::SyncSender<Event>,
     ready: mpsc::Sender<Result<u64, String>>,
 ) {
-    let mut p = match Processor::create(vm, shared) {
+    let mut p = match Processor::create(vm, shared, reply) {
         Ok(p) => p,
         Err(e) => {
             let _ = ready.send(Err(e));
@@ -1240,21 +1614,22 @@ pub fn serve(
         }
     };
     let _ = ready.send(Ok(p.cpu));
-    while let Ok(c) = commands.recv() {
-        match c.op {
+    while let Ok(op) = commands.recv() {
+        match op {
             Op::Shutdown => {
-                let _ = c.reply.send(Ok(Value::Empty));
+                let _ = p.reply.send(Ok(Value::Empty));
                 break;
             }
-            Op::Run(request, policy, observe, events) => {
+            Op::Run(request, policy, observe) => {
                 let result = p.run(request, policy, observe, &events, &commands);
-                let _ = c.reply.send(Ok(Value::Exit(result)));
-                let _ = events.send(Event::Done);
+                p.publish_parked();
+                let _ = events.send(Event::Done(result));
                 p.shared.notify_run_wakeup();
             }
             op => {
                 let result = p.execute(op);
-                let _ = c.reply.send(result);
+                p.publish_parked();
+                let _ = p.reply.send(result);
             }
         }
     }

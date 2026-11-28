@@ -112,8 +112,10 @@ one whose bindings read them, so native builds skip them: derive with
 `#[cfg_attr(all(target_arch = "wasm32", not(target_os = "emscripten")), derive(tsify::Tsify))]`
 and write tsify attributes under the same condition.
 
-Hardware profiles preserve qualified device graphs and controller settings while
-reference records continue to own identity, memory, and physical attachments.
+The record layout and the home of each fact are defined in the
+[catalog README](../../catalog/README.md); this crate implements it. Hardware
+profiles hold emulator choices and qualified device graphs, not hardware facts,
+and move to the emulation layer that README describes.
 `fujimod_catalog_construction::HardwareSelection` selects one entry from `Soc.hardware.profiles`
 and one from `Body.hardware.profiles`. Profile IDs distinguish REC, service,
 and discovery hardware configurations. Resolution refuses unknown profiles.
@@ -157,6 +159,13 @@ read side effects are excluded.
 
 Both formats are generated facts, have JSON Schemas derived from their Rust
 value types, and are checked when the catalog is loaded.
+
+`ReferenceCatalog::workflow(firmware_id)` returns an optional
+`service-workflow.generated.json` definition. It carries the located service
+setup and, when available, debug persistence. `fujimod-catalog-workflows`
+validates the closed fields, address ranges and declared firmware identity;
+review and execution authorization remain caller policy. Its JSON Schema is
+generated from the same Rust types.
 
 Parallel NAND facts use a byte-offset source window and a page-based reader
 ABI. `reader.nand` records the 512-byte or 2 KiB page contract, destination

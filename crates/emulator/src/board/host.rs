@@ -25,6 +25,26 @@ impl Board {
         Ok(serde_json::json!(state.bus.device_states(kind)))
     }
 
+    /// Every record devices have published, oldest first, each as its name
+    /// and its fields in order.
+    pub fn device_records(&self) -> Result<serde_json::Value, String> {
+        let state = self.state.try_borrow().map_err(|_| "board is executing")?;
+        Ok(serde_json::Value::Array(
+            state
+                .records
+                .iter()
+                .map(|record| {
+                    let mut row = serde_json::Map::new();
+                    row.insert("name".into(), serde_json::json!(record.name));
+                    for (key, value) in record.fields.iter() {
+                        row.insert(key.to_string(), plain(value));
+                    }
+                    serde_json::Value::Object(row)
+                })
+                .collect(),
+        ))
+    }
+
     /// Saved GIC state, for diagnostics.
     pub fn gic_state(&self) -> Result<serde_json::Value, String> {
         let state = self.state.try_borrow().map_err(|_| "board is executing")?;
@@ -33,6 +53,15 @@ impl Board {
             .as_ref()
             .map(|i| i.gic.save())
             .unwrap_or(serde_json::Value::Null))
+    }
+
+    /// The interrupt each core's GIC CPU interface would signal now; empty without a GIC.
+    pub fn gic_eligible(&self, cores: usize) -> Result<Vec<Option<usize>>, String> {
+        let state = self.state.try_borrow().map_err(|_| "board is executing")?;
+        match state.interrupts.as_ref() {
+            Some(i) => (0..cores).map(|core| i.gic.eligible(core)).collect(),
+            None => Ok(Vec::new()),
+        }
     }
 
     pub fn device_state_values(&self, kind: &str) -> Result<serde_json::Value, String> {
@@ -139,6 +168,9 @@ impl Board {
                 let capability = C::of_mut(device).ok_or(message)?;
                 let mut cx = fujimod_emulator_devices::Cx::new(host, usize::MAX, 0, id);
                 let result = input(capability, &mut cx);
+                if !cx.take_posted_writes().is_empty() {
+                    cx.fail("an external device input cannot issue bus-master MMIO writes");
+                }
                 Ok(match cx.take_refusal() {
                     Some(error) => Err(error),
                     None => result,
@@ -190,6 +222,9 @@ impl Board {
                 let device = bus.device_mut::<T>(id)?;
                 let mut cx = fujimod_emulator_devices::Cx::new(host, usize::MAX, 0, id);
                 let result = input(device, &mut cx);
+                if !cx.take_posted_writes().is_empty() {
+                    cx.fail("an external device input cannot issue bus-master MMIO writes");
+                }
                 // Return the operation's refusal inside the host result so
                 // already emitted IRQ effects still wake their controllers.
                 Ok(match cx.take_refusal() {
@@ -210,4 +245,33 @@ fn missing_capability<C: ?Sized>(device: &dyn Device) -> String {
         device.name(),
         std::any::type_name::<C>()
     )
+}
+
+/// A record value as plain JSON: integers, strings, lists and objects.
+fn plain(value: &fujimod_emulator_devices::Value) -> serde_json::Value {
+    use fujimod_emulator_devices::Value;
+    use serde_json::json;
+    match value {
+        Value::None => serde_json::Value::Null,
+        Value::Int(v) => i64::try_from(*v)
+            .map(|v| json!(v))
+            .or_else(|_| u64::try_from(*v).map(|v| json!(v)))
+            .unwrap_or_else(|_| json!(v.to_string())),
+        Value::Float(v) => json!(v),
+        Value::Bool(v) => json!(v),
+        Value::Str(v) => json!(v),
+        Value::Static(v) => json!(v),
+        Value::Hex(v) => json!(format!("{v:#x}")),
+        Value::List(v) | Value::Tuple(v) => v.iter().map(plain).collect(),
+        Value::Bytes(v) => json!(v),
+        Value::Dict(v) => serde_json::Value::Object(
+            v.iter()
+                .map(|(k, v)| match k {
+                    Value::Str(k) => (k.clone(), plain(v)),
+                    Value::Static(k) => (k.to_string(), plain(v)),
+                    k => (plain(k).to_string(), plain(v)),
+                })
+                .collect(),
+        ),
+    }
 }

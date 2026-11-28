@@ -31,6 +31,8 @@ pub struct Wiring {
     pub parameters: Option<ParameterHandle>,
     pub memory_outputs: Option<MemoryOutputHandle>,
     pub edges: fujimod_emulator_imaging::scene::FramePhases,
+    /// Comparator output wires: high once fired, low when started again.
+    pub comparator_outputs: [Option<fujimod_emulator_devices::signals::Level>; 6],
     pub start_tick: u64,
 }
 #[derive(Serialize, Deserialize)]
@@ -101,7 +103,7 @@ impl ImageInput {
             || options
                 .command_controls
                 .iter()
-                .any(|v| ![0, 2, 0x1000000, 0x1030000].contains(v))
+                .any(|v| ![0, 2, 0x30000, 0x1000000, 0x1030000].contains(v))
         {
             return Err("image input timing/command options are invalid".into());
         }
@@ -441,7 +443,11 @@ impl ImageInput {
         ];
         let words = &bank.words;
         self.film.update(|o| words[o / 4])?;
-        let mut cfa = self.cfa.as_ref().ok_or("RAW readback has no CFA layout")?.clone();
+        let mut cfa = self
+            .cfa
+            .as_ref()
+            .ok_or("RAW readback has no CFA layout")?
+            .clone();
         // The allocation retains its captured CFA phase after sensor capture
         // is disabled for memory readback. The current mode cannot rephase
         // pixels that were already written by the RAW DMA.
@@ -453,8 +459,10 @@ impl ImageInput {
             if physical(src.address, 1)? != physical(r[0x358 / 4] as u64, 1)? {
                 return Err("RAW readback source differs from the declared RAW window".into());
             }
-            cfa = cfa.window((r[0x14 / 4] >> 16 & 0x3fff) as usize,
-                             (r[0x18 / 4] >> 16 & 0x3fff) as usize);
+            cfa = cfa.window(
+                (r[0x14 / 4] >> 16 & 0x3fff) as usize,
+                (r[0x18 / 4] >> 16 & 0x3fff) as usize,
+            );
         }
         self.source.resize(src.pitch * src.height, 0);
         cx.ram_read(src.address, &mut self.source)?;
@@ -478,17 +486,17 @@ impl ImageInput {
                     target.width * 2,
                 )?;
                 cfa.render(
-                        &raw,
-                        &self.film,
-                        0,
-                        gains,
-                        256,
-                        |_, _| 2048,
-                        [0, 0, raw.width, raw.height],
-                        target.width,
-                        target.height,
-                        &mut outputs.transfers[i].pixels,
-                    )?;
+                    &raw,
+                    &self.film,
+                    0,
+                    gains,
+                    256,
+                    |_, _| 2048,
+                    [0, 0, raw.width, raw.height],
+                    target.width,
+                    target.height,
+                    &mut outputs.transfers[i].pixels,
+                )?;
             }
             Ok::<(), String>(())
         })();
@@ -541,13 +549,23 @@ impl ImageInput {
             }
             if v & 3 == 2 {
                 let preserve = self.options.phase_ack == PhaseAck::PreserveFields;
+                // An input-enable clock runs from the same enable bit that
+                // gates it, so a phase published while the input runs is
+                // acknowledged with that bit still set. Other clock modes
+                // acknowledge only a stopped input.
+                let running_input = self
+                    .options
+                    .clock
+                    .as_ref()
+                    .is_some_and(|c| c.mode == ClockMode::InputEnable);
                 if self.options.phase_ack == PhaseAck::Disabled
                     || old & 3 != 3
                     || (!preserve && (old != 3 || v != 2))
                     || preserve && (old & !3) != (v & !3)
                     || self.state.r[0x13c / 4] != 1
                     || self.state.r[0x70 / 4] & 1 != 0
-                    || self.options.phase_ack == PhaseAck::Inactive
+                    || !running_input
+                        && self.options.phase_ack == PhaseAck::Inactive
                         && self.state.r[0x48 / 4] & 1 != 0
                 {
                     return Err(
@@ -623,10 +641,12 @@ impl ImageInput {
         } else {
             v
         };
-        if let Some(i) = Self::phase(o)
-            && v & 0x10000 == 0
-        {
-            self.state.comparator_due[i] = None;
+        if let Some(i) = Self::phase(o) {
+            if v & 0x10000 == 0 {
+                self.state.comparator_due[i] = None;
+            } else if let Some(output) = &self.wiring.comparator_outputs[i] {
+                output.drive(false);
+            }
         }
         if matches!(o, 0x28 | 0x2c) {
             self.publish_grid()?;
@@ -671,6 +691,9 @@ impl ImageInput {
             };
             self.state.comparator_due[i] = None;
             self.state.r[(0xc4 + i * 0x14) / 4] &= !0x10000;
+            if let Some(output) = &self.wiring.comparator_outputs[i] {
+                output.drive(true);
+            }
             if let Some(sensor) = &mut self.wiring.sensor {
                 sensor.comparator_edge(i, tick)?;
             }

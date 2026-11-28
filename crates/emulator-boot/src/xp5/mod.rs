@@ -7,89 +7,135 @@
 mod card_image;
 mod display_output;
 pub mod firmware;
+mod loader_card;
 mod manifest;
 mod open;
+mod phase;
+mod profile;
 mod rom_start;
 mod run;
 
-pub use run::{Run, run_boot};
-
+pub use run::{Run, RunHost, run_boot};
 
 use fujimod_catalog_configuration::RunStart;
 use fujimod_catalog_resolution::ResolvedConfiguration;
 use fujimod_emulator::board::bus::Mode;
-use std::path::PathBuf;
+use std::{collections::BTreeMap, path::PathBuf};
 
 /// Explicit files and settings needed to construct an XP5 session.
 pub struct Startup {
-    pub update: PathBuf,
+    pub update: crate::FirmwareFile,
     pub manifest: Option<PathBuf>,
-    pub boot_rom: Option<PathBuf>,
+    pub boot_rom: Option<crate::FirmwareFile>,
     pub card_image: Option<PathBuf>,
     pub card_files: Vec<(String, PathBuf)>,
+    /// The loader start's card in SD slot 2: a raw image, or files for an in-memory volume.
+    pub second_card_image: Option<PathBuf>,
+    pub second_card_files: Vec<(String, PathBuf)>,
     pub scene: Option<PathBuf>,
     pub output: Option<PathBuf>,
-    pub viewer_port: Option<u16>,
     pub mode: Mode,
     pub quantum: Option<usize>,
+    /// Named camera settings (`setup=done`, `language=en`) the loader start boots with, from
+    /// the user profile the firmware's settings layout locates. Empty: the flash as installed.
+    pub camera_settings: BTreeMap<String, String>,
+    /// Byte offsets and files to overlay on the installed flash at startup.
+    pub flash_seeds: Vec<(u64, PathBuf)>,
 }
 
-pub struct Started {
-    firmware: firmware::Firmware,
-    state: manifest::BootState,
-    opened: open::Opened,
+/// The device windows a default boot of `configuration_id` builds from the catalog, as JSON.
+pub fn device_windows_json(configuration_id: &str) -> Result<String, String> {
+    let resolved = ResolvedConfiguration::bundled(configuration_id)?;
+    let state = manifest::BootState::for_firmware(&resolved.configuration.firmware_id, None)?
+        .with_catalog_windows(&resolved)?;
+    serde_json::to_string(&state.device).map_err(|error| error.to_string())
 }
 
-impl Started {
-    /// Transfer the opened board and physical input handle to a language binding.
-    pub fn into_session(
-        self,
-    ) -> (fujimod_emulator_session::Session, fujimod_emulator_xp5_board::session::Inputs, usize) {
-        (self.opened.session, self.opened.inputs, self.opened.read_limit)
-    }
-
-    pub fn session_mut(&mut self) -> &mut fujimod_emulator_session::Session {
-        &mut self.opened.session
-    }
+pub(crate) struct RunFacts {
+    pub firmware: firmware::Firmware,
+    pub state: manifest::BootState,
+    pub inputs: Option<fujimod_emulator_xp5_board::session::Inputs>,
+    pub outputs: crate::output::Outputs,
+    /// The loader start's card images, written back at the end of a run.
+    pub card_write_back: Vec<loader_card::WriteBack>,
 }
 
 pub(super) fn open_startup(
     configuration: &ResolvedConfiguration,
     startup: Startup,
-) -> Result<Started, String> {
-    let Startup { update, manifest, boot_rom: rom_path, card_image: sd_image, card_files,
-        scene, output: run_directory, viewer_port, mode, quantum: quantum_override } = startup;
+) -> Result<crate::Camera, String> {
+    let Startup {
+        update,
+        manifest,
+        boot_rom: rom_path,
+        card_image: sd_image,
+        card_files,
+        second_card_image,
+        second_card_files,
+        scene,
+        output: run_directory,
+        mode,
+        quantum: quantum_override,
+        camera_settings,
+        flash_seeds,
+    } = startup;
     let start = configuration.configuration.start;
-    if start == RunStart::SdCard && sd_image.is_none()
-        && !card_files.iter().any(|(name, _)| name.eq_ignore_ascii_case(rom_start::CARD_FILE_NAME))
+    if start == RunStart::SdCard
+        && sd_image.is_none()
+        && !card_files
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case(rom_start::CARD_FILE_NAME))
     {
         return Err("XP5 SD card startup requires marble_init.bin or an SD card image".into());
     }
     let firmware_id = configuration.configuration.firmware_id.clone();
-    let mut state = manifest::BootState::for_firmware(&firmware_id, manifest.as_deref())?;
-    let preloads = configuration.configuration.preset.as_ref()
+    let mut state = manifest::BootState::for_firmware(&firmware_id, manifest.as_deref())?
+        .with_catalog_windows(configuration)?;
+    let preloads = configuration
+        .configuration
+        .preset
+        .as_ref()
         .and_then(|preset| preset.firmware_profile_id.as_ref())
-        .and_then(|id| configuration.reference.firmware.layouts.as_ref()?.profiles.get(id))
+        .and_then(|id| {
+            configuration
+                .reference
+                .firmware
+                .layouts
+                .as_ref()?
+                .profiles
+                .get(id)
+        })
         .and_then(|profile| profile.preload.as_deref())
         .unwrap_or_default();
     state.preload.splice(..0, preloads.iter().cloned());
-    if let Some(port) = viewer_port {
-        if run_directory.is_none() {
-            return Err("the frame viewer needs a run output directory".into());
-        }
-        let display = state.device.iter_mut().find(|window| window.base == 0xff99_0000 && window.kind == "display")
-            .ok_or("configuration declares no primary display window")?;
-        display.options.insert("viewer_port".into(), toml::Value::Integer(port.into()));
-    }
-    let update_bytes = std::fs::read(&update).map_err(|e| format!("{}: {e}", update.display()))?;
+    let update_bytes = update.read(crate::firmware_file::MAX_BYTES)?;
     let firmware = firmware::Firmware::from_update(&firmware_id, update_bytes, true)?;
     if let Some(directory) = &run_directory {
         std::fs::create_dir_all(directory).map_err(|error| error.to_string())?;
     }
-    let mut runtime_files = Vec::new();
-    let rom = if matches!(start, RunStart::Rom | RunStart::SdCard) {
-        let start = match (rom_path.as_deref(), start) {
-            (Some(path), _) => rom_start::RomStart::load(path, true, card_files, true)?,
+    let mut loader = Vec::new();
+    let rom = if matches!(start, RunStart::Rom | RunStart::SdCard | RunStart::Setup) {
+        if second_card_image.is_some() || !second_card_files.is_empty() {
+            return Err("a card in SD slot 2 needs the loader start".into());
+        }
+        let mut setup_handoff = false;
+        let start = match (rom_path, start) {
+            (None, RunStart::Setup) => {
+                setup_handoff = true;
+                loader.extend(loader_card::LoaderCard::load(
+                    loader_card::SLOT,
+                    sd_image.as_deref(),
+                    &card_files,
+                )?);
+                for card in &loader {
+                    card.apply(&mut state)?;
+                }
+                let handoff = rom_start::SetupHandoff::for_firmware(&firmware_id)
+                    .ok_or("this firmware declares no setup-stage start")??;
+                rom_start::RomStart::from_setup_handoff(handoff)?
+            }
+            (Some(rom), _) => rom_start::RomStart::load(rom, true, card_files, true)?
+                .with_setup_windows_of(&firmware_id)?,
             (None, RunStart::SdCard) => {
                 let handoff = rom_start::Handoff::for_firmware(&firmware_id)
                     .ok_or("this SD card start requires --boot-rom")??;
@@ -98,7 +144,7 @@ pub(super) fn open_startup(
             (None, _) => return Err("ROM startup requires --boot-rom".into()),
         };
         Some(match &sd_image {
-            Some(image) => {
+            Some(image) if !setup_handoff => {
                 let start = start.with_card_image(image)?;
                 if let Some(card) = &start.card_image {
                     for line in &card.layout {
@@ -108,16 +154,41 @@ pub(super) fn open_startup(
                 }
                 start
             }
-            None => start,
+            _ => start,
         })
     } else {
         if rom_path.is_some() {
             return Err("a boot ROM requires a ROM or SD card startup".into());
         }
-        runtime_files = card_files;
+        // The loader start's cards, inserted before the board is built (loader_card.rs).
+        loader.extend(loader_card::LoaderCard::load(
+            loader_card::SLOT,
+            sd_image.as_deref(),
+            &card_files,
+        )?);
+        loader.extend(loader_card::LoaderCard::load(
+            loader_card::SLOT_2,
+            second_card_image.as_deref(),
+            &second_card_files,
+        )?);
+        for card in &loader {
+            card.apply(&mut state)?;
+        }
         None
     };
-    let mut opened = open::open_from(
+    // A ROM or SD card start drops the hand-off preload: stage one builds that block itself,
+    // from the power-controller registers the profile header also goes into.
+    let profile = if camera_settings.is_empty() {
+        None
+    } else {
+        Some(profile::place(
+            &mut state,
+            &firmware,
+            configuration,
+            &camera_settings,
+        )?)
+    };
+    let opened = open::open_from(
         &firmware,
         &state,
         configuration,
@@ -126,9 +197,33 @@ pub(super) fn open_startup(
         mode,
         quantum_override,
         rom.as_ref(),
+        &loader,
+        profile.as_ref(),
+        &flash_seeds,
     )?;
-    if rom.is_none() {
-        crate::media::attach(&mut opened.session, sd_image.as_deref(), &runtime_files)?;
-    }
-    Ok(Started { firmware, state, opened })
+    let card_write_back = loader
+        .into_iter()
+        .filter_map(|card| card.write_back)
+        .collect();
+    let open::Opened {
+        session,
+        inputs,
+        outputs,
+        ticks_per_second,
+        quantum,
+        read_limit,
+    } = opened;
+    Ok(crate::Camera {
+        session,
+        read_limit,
+        ticks_per_second,
+        quantum,
+        xp5: Some(RunFacts {
+            firmware,
+            state,
+            inputs: Some(inputs),
+            outputs,
+            card_write_back,
+        }),
+    })
 }

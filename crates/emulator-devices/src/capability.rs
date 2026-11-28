@@ -1,9 +1,9 @@
 //! What sessions and bindings do with devices, without naming their models. A model implements
 //! a capability trait and returns itself from the matching `Device` accessor.
-use fujimod_framebuffer::frame::Frame;
 use crate::parts::sd_card::faults::{DataFault, DataFaultEvent};
 use crate::parts::{nand::Nand, sd_card::Card, touch_input::ContactInput};
 use crate::{Cx, Device};
+use fujimod_framebuffer::frame::Frame;
 
 /// Finds a capability on a device.
 pub trait Capability: 'static {
@@ -13,8 +13,6 @@ pub trait Capability: 'static {
 
 /// Analog input samples an ADC converts.
 pub trait AnalogInputs {
-    /// The shared external input levels the converter samples.
-    fn external_inputs(&self) -> crate::parts::analog::Samples;
     fn samples(&self) -> Vec<u16>;
     fn set_sample(&mut self, channel: usize, value: u16) -> Result<(), String>;
 }
@@ -42,10 +40,57 @@ impl Capability for dyn GravityInput {
     }
 }
 
+/// External raw proximity counts supplied to a sensor on an I2C bus.
+pub trait ProximityInput {
+    fn admit_sample(&self, address: u8, sample: u16) -> Result<(), String>;
+    fn set_sample(&mut self, cx: &mut Cx<'_>, address: u8, sample: u16) -> Result<(), String>;
+}
+impl Capability for dyn ProximityInput {
+    fn of(device: &dyn Device) -> Option<&Self> {
+        device.proximity_input()
+    }
+    fn of_mut(device: &mut dyn Device) -> Option<&mut Self> {
+        device.proximity_input_mut()
+    }
+}
+
+/// External electrical levels on a GPIO controller's input pins.
+pub trait GpioInputs {
+    /// Refuse changes the controller cannot accept, without applying any.
+    fn admit_inputs(&self, changes: &[(crate::parts::pins::Pin, bool)]) -> Result<(), String>;
+    /// Apply changes; the board wakes the controller afterwards.
+    fn request_inputs(&mut self, changes: &[(crate::parts::pins::Pin, bool)])
+    -> Result<(), String>;
+}
+impl Capability for dyn GpioInputs {
+    fn of(device: &dyn Device) -> Option<&Self> {
+        device.gpio_inputs()
+    }
+    fn of_mut(device: &mut dyn Device) -> Option<&mut Self> {
+        device.gpio_inputs_mut()
+    }
+}
+
+/// A command dial the host turns by detent edges, each applied at its own due time.
+pub trait RotaryInput {
+    /// Refuse a turn the dial cannot queue, without queuing any of it.
+    fn admit_edges(&self, now: u64, edges: i32) -> Result<(), String>;
+    /// Queue a turn; the board wakes the device afterwards.
+    fn queue_edges(&mut self, now: u64, edges: i32) -> Result<(), String>;
+}
+impl Capability for dyn RotaryInput {
+    fn of(device: &dyn Device) -> Option<&Self> {
+        device.rotary_input()
+    }
+    fn of_mut(device: &mut dyn Device) -> Option<&mut Self> {
+        device.rotary_input_mut()
+    }
+}
+
 /// Status registers of serial endpoints that external inputs drive.
 pub trait SerialStatus {
-    fn status_value(&self, route: usize, register: u8) -> Result<u8, String>;
-    fn status_input(&mut self, route: usize, register: u8, value: u8) -> Result<(), String>;
+    fn status_value(&self, route: usize, register: u8) -> Result<u16, String>;
+    fn status_input(&mut self, route: usize, register: u8, value: u16) -> Result<(), String>;
 }
 impl Capability for dyn SerialStatus {
     fn of(device: &dyn Device) -> Option<&Self> {
@@ -84,6 +129,24 @@ impl Capability for dyn HdmiOutput {
     }
 }
 
+/// A bus condition a USB host waits for before its next transaction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UsbHostWait {
+    /// The device has enabled its controller and pulled up the bus.
+    Enabled,
+    /// No transaction is pending at the device.
+    Idle,
+    /// The device consumed the last setup packet.
+    SetupTaken,
+    /// The device consumed a control OUT data packet of this many bytes.
+    ControlOutTaken(usize),
+    /// The device consumed the last OUT packet on this endpoint, so it can
+    /// take another.
+    OutTaken(u8),
+    /// This IN endpoint holds a packet.
+    InPacket(u8),
+}
+
 /// A USB device port the host drives.
 pub trait UsbPort {
     fn cable_connected(&self) -> bool;
@@ -93,6 +156,12 @@ pub trait UsbPort {
     fn host_out(&mut self, cx: &mut Cx<'_>, endpoint: u8, packet: &[u8]) -> Result<(), String>;
     fn host_in(&mut self, cx: &mut Cx<'_>, endpoint: u8, size: usize) -> Result<Vec<u8>, String>;
     fn host_in_token(&mut self, cx: &mut Cx<'_>, endpoint: u8) -> Result<(), String>;
+    /// Whether the bus is in `wait`'s condition.
+    fn host_ready(&self, wait: UsbHostWait) -> Result<bool, String>;
+    /// Whether an empty IN endpoint needs an IN token before the device fills it.
+    fn host_in_wants_token(&self, endpoint: u8) -> Result<bool, String>;
+    /// The largest bulk packet.
+    fn packet_bytes(&self) -> Result<usize, String>;
 }
 impl Capability for dyn UsbPort {
     fn of(device: &dyn Device) -> Option<&Self> {
@@ -140,6 +209,23 @@ impl Capability for dyn CardSlot {
     }
 }
 
+/// A memory device whose windows the processors may execute from. The board
+/// reads a fetched page once through the device's ordinary reads, in the
+/// device's state at the fetch, and maps that copy read-execute. The copy
+/// holds until `epoch` moves: the device advances it whenever a read of the
+/// window could return different bytes (array contents or read mode).
+pub trait ExecuteInPlace {
+    fn epoch(&self) -> u64;
+}
+impl Capability for dyn ExecuteInPlace {
+    fn of(device: &dyn Device) -> Option<&Self> {
+        device.execute_in_place()
+    }
+    fn of_mut(_device: &mut dyn Device) -> Option<&mut Self> {
+        None
+    }
+}
+
 /// A display controller's scanout, read through board RAM.
 pub trait ScanoutSource {
     fn metadata(&self) -> serde_json::Value;
@@ -169,7 +255,12 @@ impl Capability for dyn ScanoutSource {
 
 /// A clocked frame source: its frame period and the cadence of its statistics frames.
 pub trait FrameSource {
-    fn configure(&mut self, period: u64, cadence: StatisticsCadence, now: u64) -> Result<(), String>;
+    fn configure(
+        &mut self,
+        period: u64,
+        cadence: StatisticsCadence,
+        now: u64,
+    ) -> Result<(), String>;
     /// The source's clock, cadence and latched exposure, for diagnostics.
     fn frame_state(&self) -> serde_json::Value;
     /// Frame index and latched sensor exposure in seconds and analog gain.

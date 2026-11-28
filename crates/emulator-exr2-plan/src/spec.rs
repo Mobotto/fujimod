@@ -100,6 +100,9 @@ pub enum SensorControls {
 }
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
+// Plans are deserialized once and converted immediately; boxing the largest
+// field would buy nothing and would change how a missing field is accepted.
+#[allow(clippy::large_enum_variant)]
 pub enum SerialEndpoint {
     #[serde(rename = "lens-unit")]
     LensUnit {
@@ -110,6 +113,8 @@ pub enum SerialEndpoint {
         position: Option<String>,
         optics: Option<Iris>,
         focus: Option<FocusAxis>,
+        #[serde(default)]
+        nd: Option<NdFilter>,
     },
     Stabilizer {
         options: serde_json::Value,
@@ -137,6 +142,22 @@ pub enum SerialEndpoint {
 pub struct Iris {
     pub output: String,
     pub positions: Vec<(i64, f64)>,
+    /// Optional ND transmission wire (factor on f-number squared, 1 = no filter).
+    #[serde(default)]
+    pub nd: Option<String>,
+}
+/// A built-in ND filter on a lens-unit output register: `insert_mask` / `remove_mask`
+/// coil pulses move it; while it is in, `transmission` holds `factor` and the
+/// `aperture` wire (f-number squared) is scaled by it.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NdFilter {
+    pub register: u16,
+    pub insert_mask: u16,
+    pub remove_mask: u16,
+    pub factor: f64,
+    pub aperture: String,
+    pub transmission: String,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -166,6 +187,8 @@ pub struct InputSignal {
 }
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
+// As above: a transient deserialization value, not a stored plan.
+#[allow(clippy::large_enum_variant)]
 pub enum Model {
     Power {
         options: super::serial::Options,
@@ -315,6 +338,13 @@ pub enum Model {
         options: serde_json::Value,
         gpio: String,
     },
+    ContactCam {
+        options: serde_json::Value,
+        gpio: String,
+        /// Logic-level wire whose rising edge releases the cam's latch.
+        #[serde(default)]
+        release: Option<String>,
+    },
     #[serde(rename = "exr2-pulse")]
     PulseUnit {
         options: pulse::Options,
@@ -347,6 +377,9 @@ pub enum Model {
         pulses: String,
         gpio: String,
         clock_irq: InterruptLine,
+        /// Iris driven by this bridge: physical position to f-number.
+        #[serde(default)]
+        optics: Option<Iris>,
     },
     Block86000 {
         options: pulse::block86000::Options,
@@ -431,6 +464,10 @@ pub enum Model {
         statistics_grid: Option<String>,
         frame_period: Option<String>,
         edges: String,
+        /// Logic-level wires each comparator output drives: high once it
+        /// fires, low when started again.
+        #[serde(default)]
+        comparator_outputs: [Option<String>; 6],
     },
     OutputChannel {
         options: serde_json::Value,
@@ -554,6 +591,7 @@ impl Model {
             Model::Adc { .. } => "adc",
             Model::Gpio { .. } => "gpio",
             Model::ContactActuator { .. } => "contact-actuator",
+            Model::ContactCam { .. } => "contact-cam",
             Model::PulseUnit { .. } => "exr2-pulse",
             Model::SerialChannel { .. } => "serial-channel",
             Model::SpiController { .. } => "spi-controller",
@@ -597,15 +635,31 @@ impl Model {
             Model::Adapter { .. } => "adapter",
         }
     }
+
+    /// Whether a plan node of `kind` carries an options object.
+    ///
+    /// Every model variant reads `options` except these structural ones, whose
+    /// fields are entirely declared by the construction topology.
+    pub fn carries_options(kind: &str) -> bool {
+        !matches!(
+            kind,
+            "adapter"
+                | "face-results"
+                | "image-transfer"
+                | "sdhci-clocks"
+                | "spi-controller"
+                | "x-mount-lens"
+        )
+    }
 }
 
 impl Model {
     pub fn node_references(&self) -> Vec<&str> {
         let mut refs = vec![];
         match self {
-            Self::Power { gpio, .. } | Self::ContactActuator { gpio, .. } => {
-                refs.push(gpio.as_str())
-            }
+            Self::Power { gpio, .. }
+            | Self::ContactActuator { gpio, .. }
+            | Self::ContactCam { gpio, .. } => refs.push(gpio.as_str()),
             Self::SdHost {
                 pins, clock_gate, ..
             } => {

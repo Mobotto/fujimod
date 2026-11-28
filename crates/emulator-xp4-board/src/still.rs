@@ -85,8 +85,16 @@
 //! plane (driver 0x109a248). 2636 source lines then fill 1318 rows at
 //! pitch 0x9000 and 2160 output lines exactly the 1080 rows of the encoder
 //! ring at pitch 0x5600. An odd output height repeats its last line; a
-//! Y0L2 block takes the chroma of its upper left pixel. Formats 1 and 2
-//! refuse.
+//! Y0L2 block takes the chroma of its upper left pixel.
+//!
+//! A format 1 source is 10-bit 4:2:2 lines: the firmware's line length
+//! 0x11563bc gives 8n/3 bytes for n pixels of format 0x80402 (RESZ code 1,
+//! 0x1e74404) and its alignment 0x1e891e0 six pixels, so six pixels fill
+//! 16 bytes, four little-endian words of three 10-bit samples. The order of
+//! the samples in those words is not read; it is declared as the usual
+//! one, Cb0 Y0 Cr0, Y1 Cb2 Y2, Cr2 Y3 Cb4, Y4 Cr4 Y5 at bits 0, 10 and 20.
+//! A line takes ceil(width / 6) x 16 bytes. Format 1 outputs and format 2
+//! on either side refuse.
 //!
 //! # RECC output (opt-in)
 //!
@@ -101,6 +109,21 @@
 //!   writes the packed 4:2:2 picture at +0x70 (+0x74), pitch +0x80, from
 //!   line +0x54 >> 16. The two passes are the halves of one picture (lines
 //!   0 and 2088), written 64 lines and 128 pixels into the picture buffer.
+//! - mode +0x08 = 0x620001: output select 1 (bits 2..0, 0x1dc2f74), which
+//!   a still with a RAW file programs. The select comes from the step code
+//!   (0x1e8ffa0: codes 0 and 1); one such step is the defect correction,
+//!   whose output may sit just before the RAW (in place). The driver
+//!   (0x1dc2980) clears the enable (bit 24) of +0x8c, keeps +0x88 and
+//!   +0x90, and moves +0x70 (+0x74) back by +0x80 x (+0x1c >> 16) +
+//!   2 x (+0x1c bits 15..0), the source window's start. The model writes
+//!   the band's 16-bit RAW samples unchanged (no defect is corrected), each
+//!   at its source line, so line `j` of the band lands at +0x70 +
+//!   (+0x1c >> 16 + j) x +0x80. A later band that reads that output takes
+//!   the X-Trans site of the samples' source line and column, until the
+//!   copy pass. Declared: the samples' identity and that placement. An
+//!   output start (+0x54) other than 0, or an output pitch (+0x80) other
+//!   than the source pitch (+0x14), refuses.
+//!   Selects 2 and 3 on a band refuse.
 //! - mode +0x08 = 2: channel 2 reads +0x3c (+0x40), pitch +0x4c, size +0x50
 //!   (lines << 16 | pixels, 4176 x 6256), and channel 4 writes it at the
 //!   start of the buffer.
@@ -134,14 +157,13 @@
 //!
 //! # RECC color pages
 //!
-//! RECC owns two parameter pages besides its control page ([`Contract::pages`]):
-//! RECC + 0x4000 (0xfff86000, the tone page) and RECC + 0x5000 (0xfff87000,
-//! the YCbCr page). The X-T3 5.11 still capture programs both before the
-//! band passes. Every word of a parameter page takes any value and reads it
-//! back: which words the setters write, and how wide each is, is not
-//! declared, so no write there refuses. The pages between them (0xfff83000
-//! to 0xfff85000) are not RECC's: the catalog declares them as plain
-//! register blocks.
+//! RECC owns five parameter pages besides its control page ([`Contract::pages`]):
+//! RECC + 0x1000..+0x3000 (0xfff83000 to 0xfff85000, the register-load pages)
+//! and RECC + 0x4000/+0x5000 (0xfff86000, the tone page, and 0xfff87000, the
+//! YCbCr page). The X-T3 5.11 still capture programs them before the band
+//! passes. Every word of a parameter page takes any value and reads it back:
+//! which words the setters write, and how wide each is, is not declared, so no
+//! write there refuses.
 //!
 //! [`Engine::firmware_color`] (opt-in, on a developing RECC) develops the
 //! still bands (mode 0x620000) with the color these two pages hold when the
@@ -149,7 +171,16 @@
 //! page's matrix and three curves, then the YCbCr page's matrix. A band
 //! pass whose pages hold no matrix refuses, and so does a movie band (mode
 //! 0x422000): which color the firmware programs for the movie is not
-//! modeled.
+//! modeled. [`Engine::firmware_white_balance`] (opt-in, on top) first scales
+//! each channel by the tone page's channel gains (+0x088, +0x08c) relative
+//! to declared reference gains, [`Engine::firmware_chroma_matrix`] (opt-in,
+//! on top) passes the chroma through the 2x2 chroma matrix the YCbCr page
+//! switches on (+0x200 bit 4, +0x238, +0x23c), and
+//! [`Engine::firmware_luma_bands`] (opt-in, on top) scales the chroma by the
+//! YCbCr page's luma bands (+0x258..+0x26c), all read when the pass ends
+//! ([`FirmwareColor::with_white_balance`],
+//! [`FirmwareColor::with_chroma_matrix`],
+//! [`FirmwareColor::with_luma_bands`]).
 use fujimod_emulator_devices::{Cx, Device};
 use fujimod_emulator_xpp::development::{
     FirmwareColor, YcLayout, develop, develop_firmware, scaled_line, size, step, y0l2_sample,
@@ -285,7 +316,9 @@ impl Contract {
                 .chain(&self.readable)
                 .all(|o| o & 3 == 0 && *o < WINDOW)
             && self.ready.iter().chain(&self.idle).all(bit)
-            && self.mask(self.start.0).is_some_and(|m| m & self.start.1 != 0)
+            && self
+                .mask(self.start.0)
+                .is_some_and(|m| m & self.start.1 != 0)
             && self.start.1.count_ones() == 1
             && self.status(self.start.0) & self.start.1 == 0
             && self.acknowledge.is_none_or(|(o, bit)| {
@@ -293,9 +326,7 @@ impl Contract {
             })
             && self.flags.is_none_or(|f| {
                 self.acknowledge.is_none()
-                    && [f.raw, f.pending]
-                        .iter()
-                        .all(|o| self.readable.contains(o))
+                    && [f.raw, f.pending].iter().all(|o| self.readable.contains(o))
                     && self.mask(f.pending).is_some_and(|m| m & f.done != 0)
                     && self.mask(f.enable).is_some_and(|m| m & f.done != 0)
                     && self.mask(f.raw).is_none()
@@ -427,9 +458,10 @@ pub fn contract(kind: Kind) -> Contract {
                 // timer interrupts; that mode 3 is an edge is inferred, not measured.
                 acknowledge: None,
                 flags: None,
-                // The tone (0xfff86000) and YCbCr (0xfff87000) pages, see
-                // the module notes.
-                pages: vec![0x4000, 0x5000],
+                // The three parameter pages (0xfff83000..0xfff85000), the tone
+                // page (0xfff86000) and the YCbCr page (0xfff87000), see the
+                // module notes.
+                pages: vec![0x1000, 0x2000, 0x3000, 0x4000, 0x5000],
                 output: Output::NotComputed,
             }
         }
@@ -699,6 +731,25 @@ struct State {
     raw: u32,
     #[serde(default)]
     pending: u32,
+    /// The RAW written in place by output select 1 passes since the last
+    /// copy: `[start, end, shift]`, where the sample at `address` in
+    /// `start..end` is the RAW sample at `address + shift`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    corrected: Option<[u64; 3]>,
+}
+
+/// Y, Cb and Cr of pixel `x` of a format 1 line: 10-bit 4:2:2, six pixels
+/// in four little-endian words of three 10-bit samples (bits 0, 10, 20),
+/// in the declared order Cb0 Y0 Cr0, Y1 Cb2 Y2, Cr2 Y3 Cb4, Y4 Cr4 Y5; a
+/// pixel takes its pair's chroma.
+fn packed10_sample(line: &[u8], x: usize) -> [u16; 3] {
+    let group = &line[x / 6 * 16..][..16];
+    let at = |i: usize| {
+        let word = u32::from_le_bytes(group[i / 3 * 4..][..4].try_into().expect("4 bytes"));
+        (word >> (10 * (i % 3)) & 0x3ff) as u16
+    };
+    let (i, pair) = (x % 6, x % 6 / 2);
+    [at(2 * i + 1), at(4 * pair), at(4 * pair + 2)]
 }
 
 pub struct Engine {
@@ -709,6 +760,13 @@ pub struct Engine {
     contract: Contract,
     /// RECC develops its still bands with the color its pages hold.
     firmware_color: bool,
+    /// ... and with the tone page's white balance relative to these declared
+    /// reference (R, G, B) gains.
+    firmware_white_balance: Option<[u32; 3]>,
+    /// ... and with the YCbCr page's luma bands.
+    firmware_luma_bands: bool,
+    /// ... and with the YCbCr page's 2x2 chroma matrix.
+    firmware_chroma_matrix: bool,
     state: State,
 }
 
@@ -726,6 +784,9 @@ impl Engine {
             ticks,
             contract,
             firmware_color: false,
+            firmware_white_balance: None,
+            firmware_luma_bands: false,
+            firmware_chroma_matrix: false,
             state: State::default(),
         })
     }
@@ -768,6 +829,46 @@ impl Engine {
         self.firmware_color = true;
         Ok(self)
     }
+    /// A firmware-color RECC also applies the white balance of its tone
+    /// page's channel gains, relative to the declared `reference` (R, G, B)
+    /// gains at which the declared scene renders neutral (opt-in, see the
+    /// module notes).
+    pub fn firmware_white_balance(mut self, reference: [u32; 3]) -> Result<Self, String> {
+        let name = self.contract.name;
+        if !self.firmware_color {
+            return Err(format!("{name} white balance needs the firmware color"));
+        }
+        if reference.contains(&0) {
+            return Err(format!("{name} reference white-balance gain is zero"));
+        }
+        self.firmware_white_balance = Some(reference);
+        Ok(self)
+    }
+    /// A firmware-color RECC also scales the chroma of its still bands by
+    /// the luma bands of its YCbCr page (opt-in, see the module notes).
+    pub fn firmware_luma_bands(mut self) -> Result<Self, String> {
+        if !self.firmware_color {
+            return Err(format!(
+                "{} luma bands need the firmware color",
+                self.contract.name
+            ));
+        }
+        self.firmware_luma_bands = true;
+        Ok(self)
+    }
+    /// A firmware-color RECC also passes the chroma of its still bands through
+    /// the 2x2 chroma matrix of its YCbCr page, when the page switches it on
+    /// (opt-in, see the module notes).
+    pub fn firmware_chroma_matrix(mut self) -> Result<Self, String> {
+        if !self.firmware_color {
+            return Err(format!(
+                "{} chroma matrix needs the firmware color",
+                self.contract.name
+            ));
+        }
+        self.firmware_chroma_matrix = true;
+        Ok(self)
+    }
     /// The words of the parameter page at `page`, by their offset in it.
     fn page_words(&self, page: u64) -> BTreeMap<u64, u32> {
         self.state
@@ -776,9 +877,21 @@ impl Engine {
             .map(|(&o, &v)| (o - page, v))
             .collect()
     }
+    /// Where the RAW sample read at `address` came from: in the RAW an
+    /// output select 1 pass wrote in place, its source; elsewhere, itself.
+    fn origin(&self, address: u64) -> u64 {
+        match self.state.corrected {
+            Some([start, end, shift]) if (start..end).contains(&address) => {
+                address.wrapping_add(shift)
+            }
+            _ => address,
+        }
+    }
     /// The X-Trans site of a pass's first RAW sample.
-    fn site(name: &str, raw: Raw, source: u64, pitch: u64) -> Result<(usize, usize), String> {
-        let offset = source
+    fn site(&self, raw: Raw, source: u64, pitch: u64) -> Result<(usize, usize), String> {
+        let name = self.contract.name;
+        let offset = self
+            .origin(source)
             .checked_sub(raw.address)
             .filter(|_| pitch == raw.pitch)
             .ok_or_else(|| format!("{name} source {source:#x} is not in the declared RAW"))?;
@@ -821,7 +934,7 @@ impl Engine {
             ));
         }
         let source = address(0x10, 0x0c) + (word(0x1c) >> 16) * spitch;
-        let phase = Self::site(name, raw, source, spitch)?;
+        let phase = self.site(raw, source, spitch)?;
         // RAW line of band line j: the same step down as across.
         let raw_line = |j: u64| (j * window / width) as usize;
         let count = raw_line(lines - 1) as u64 + 1;
@@ -847,35 +960,86 @@ impl Engine {
         Ok(())
     }
     /// One RECC pass: a band developed from the RAW, or the copy into place.
-    fn pass(&self, cx: &mut Cx<'_>, raw: Raw) -> Result<(), String> {
+    fn pass(&mut self, cx: &mut Cx<'_>, raw: Raw) -> Result<(), String> {
         let name = self.contract.name;
         let word = |o| u64::from(self.word(o));
         let address = |high, low| (word(high) & 3) << 32 | word(low);
         if word(0x1c) & 0xffff != 0 || word(0x54) & 0xffff != 0 {
             return Err(format!("{name} pass starts at a column"));
         }
+        // The RAW region a select 1 pass rewrites, and what the copy clears.
+        let mut corrected = self.state.corrected;
         let (first, rows) = match self.word(0x008) {
             0x0062_0000 => {
                 let (pitch, band) = (word(0x14), word(0x18));
                 let (lines, width) = (band >> 16, band & 0xffff);
                 let source = address(0x10, 0x0c) + (word(0x1c) >> 16) * pitch;
-                let phase = Self::site(name, raw, source, pitch)?;
+                let phase = self.site(raw, source, pitch)?;
                 let length = pitch * lines.saturating_sub(1) + 2 * width;
                 let bytes = cx.ram_bytes(source, length as usize)?;
                 let (pitch, lines, width) = (pitch as usize, lines as usize, width as usize);
                 let rows = if self.firmware_color {
-                    let color = FirmwareColor::from_words(
-                        &self.page_words(0x4000),
-                        &self.page_words(0x5000),
-                    )
-                    .map_err(|e| format!("{name}: {e}"))?;
+                    let (tone, ycbcr) = (self.page_words(0x4000), self.page_words(0x5000));
+                    let mut color = FirmwareColor::from_words(&tone, &ycbcr)
+                        .map_err(|e| format!("{name}: {e}"))?;
+                    if let Some(reference) = self.firmware_white_balance {
+                        color = color
+                            .with_white_balance(&tone, reference)
+                            .map_err(|e| format!("{name}: {e}"))?;
+                    }
+                    if self.firmware_chroma_matrix {
+                        color = color.with_chroma_matrix(&ycbcr);
+                    }
+                    if self.firmware_luma_bands {
+                        color = color.with_luma_bands(&ycbcr);
+                    }
                     develop_firmware(&bytes, pitch, lines, width, phase, &color)?
                 } else {
                     develop(&bytes, pitch, lines, width, phase, None)?
                 };
                 (word(0x54) >> 16, rows)
             }
+            // Output select 1, the defect pass (see the module notes): the
+            // band's RAW samples, unchanged, at the source window's lines.
+            0x0062_0001 => {
+                let (pitch, band) = (word(0x14), word(0x18));
+                let (lines, width) = (band >> 16, band & 0xffff);
+                if word(0x54) != 0
+                    || lines == 0
+                    || width == 0
+                    || pitch < 2 * width
+                    || word(0x80) != pitch
+                {
+                    return Err(format!(
+                        "{name} select 1 band {width}x{lines} pitch {pitch} -> {}, output line {}",
+                        word(0x80),
+                        word(0x54) >> 16
+                    ));
+                }
+                let start = word(0x1c) >> 16;
+                let source = address(0x10, 0x0c) + start * pitch;
+                self.site(raw, source, pitch)?;
+                let output = address(0x74, 0x70) + start * pitch;
+                let (end, shift) = (
+                    output + lines * pitch,
+                    self.origin(source).wrapping_sub(output),
+                );
+                corrected = Some(match corrected {
+                    // The next band of the same step: one region.
+                    Some([a, b, s]) if s == shift && a <= end && output <= b => {
+                        [a.min(output), b.max(end), shift]
+                    }
+                    _ => [output, end, shift],
+                });
+                let bytes = cx.ram_bytes(source, (pitch * (lines - 1) + 2 * width) as usize)?;
+                let rows = bytes
+                    .chunks(pitch as usize)
+                    .map(|row| row[..2 * width as usize].to_vec())
+                    .collect();
+                (start, rows)
+            }
             2 => {
+                corrected = None;
                 let (pitch, picture) = (word(0x4c), word(0x50));
                 let (lines, width) = (picture >> 16, picture & 0xffff);
                 if lines == 0 || width == 0 || pitch < 2 * width {
@@ -902,6 +1066,7 @@ impl Engine {
             }
             cx.ram_write(output + y as u64 * pitch, row)?;
         }
+        self.state.corrected = corrected;
         Ok(())
     }
     /// Scales the programmed picture (nearest neighbour), packed 4:2:2 lines
@@ -914,7 +1079,14 @@ impl Engine {
             3 => Some(YcLayout::Y0l2),
             _ => None,
         };
-        let (Some(input), Some(layout_out)) = (layout(format & 3), layout(format >> 4 & 3)) else {
+        // A format 1 source is 10-bit 4:2:2 lines, six pixels in 16 bytes.
+        let packed10 = format & 3 == 1;
+        let input = if packed10 {
+            Some(YcLayout::Lines)
+        } else {
+            layout(format & 3)
+        };
+        let (Some(input), Some(layout_out)) = (input, layout(format >> 4 & 3)) else {
             return Err(format!("{name} format {format:#x} is not modeled"));
         };
         let ((sh, sw), (oh, ow)) = (size(self.word(0x00c)), size(self.word(0x018)));
@@ -924,7 +1096,12 @@ impl Engine {
         let address = |high, low| u64::from(self.word(high) & 3) << 32 | u64::from(self.word(low));
         let (source, spitch) = (address(0x0c0, 0x0c4), self.word(0x0d0) as usize);
         let (output, opitch) = (address(0x0d4, 0x0d8), self.word(0x0e4) as usize);
-        let (sline, oline) = (sw * 2 * input.lines(), ow * 2 * layout_out.lines());
+        let sline = if packed10 {
+            sw.div_ceil(6) * 16
+        } else {
+            sw * 2 * input.lines()
+        };
+        let oline = ow * 2 * layout_out.lines();
         if sw % 2 != 0 || ow % 2 != 0 || sline > spitch || oline > opitch {
             return Err(format!(
                 "{name} {sw}x{sh} pitch {spitch} -> {ow}x{oh} pitch {opitch}"
@@ -935,6 +1112,7 @@ impl Engine {
         // 10-bit Y, Cb and Cr of a source pixel; a packed pixel takes its
         // pair's chroma.
         let sample = |x: usize, y: usize| match input {
+            _ if packed10 => packed10_sample(&pixels[y * spitch..], x),
             YcLayout::Y0l2 => y0l2_sample(&pixels[y / 2 * spitch..], x, y % 2),
             YcLayout::Lines => {
                 let row = &pixels[y * spitch + x / 2 * 4..];
@@ -982,7 +1160,8 @@ impl Engine {
     fn check(&self, state: &State) -> Result<(), String> {
         let declared = |o: &u64, v: &u32| {
             self.contract.mask(*o).is_some_and(|m| {
-                v & !m == 0 && v & self.contract.status(*o) == 0
+                v & !m == 0
+                    && v & self.contract.status(*o) == 0
                     && !(*o == self.contract.start.0 && v & self.contract.start.1 != 0)
             })
         };
@@ -1223,7 +1402,10 @@ mod tests {
         let saved = e.save();
         let mut other = engine();
         other.restore(&saved).unwrap();
-        assert_eq!(read(&mut other, &mut h, 0x00), 0x8000_0000 | 2 << 4 | 1 << 16);
+        assert_eq!(
+            read(&mut other, &mut h, 0x00),
+            0x8000_0000 | 2 << 4 | 1 << 16
+        );
     }
 
     #[test]
@@ -1282,7 +1464,7 @@ mod tests {
         }
         assert_eq!(r(&mut e, &mut h, 0x88), 1 << 24 | 0x1234);
         let mut cx = Cx::new(&mut h, 0, 0, 0);
-        e.write(&mut cx, RECC + 0x00, 4, 1);
+        e.write(&mut cx, RECC, 4, 1);
         assert!(cx.refusal().is_some());
     }
 
@@ -1562,8 +1744,8 @@ mod tests {
         }
     }
 
-    /// Formats 1 and 2 (+0x08 bits 1..0 or 5..4), odd widths, a pitch
-    /// shorter than a line and a zero step refuse when the job ends.
+    /// Format 2 (+0x08 bits 1..0 or 5..4), a format 1 output, odd widths,
+    /// a pitch shorter than a line and a zero step refuse when the job ends.
     #[test]
     fn a_job_outside_the_modeled_layout_refuses() {
         let base = job(
@@ -1579,7 +1761,8 @@ mod tests {
             words
         };
         for (words, expected) in [
-            (with(0x008, 0x101), "format 0x101 is not modeled"),
+            (with(0x008, 0x102), "format 0x102 is not modeled"),
+            (with(0x008, 0x110), "format 0x110 is not modeled"),
             (with(0x008, 0x120), "format 0x120 is not modeled"),
             (with(0x00c, 0x0001_0002), "3x2"),
             (with(0x0d0, 6), "pitch 6"),
@@ -1692,6 +1875,115 @@ mod tests {
         }
     }
 
+    /// Output select 1 (mode 0x620001): two bands. As the driver does, each
+    /// pass's buffer (0x1000 advanced by the lines before it) is moved back
+    /// by the band's source start, so both program +0x70 = 0x1000. Each
+    /// band's RAW samples land unchanged at their source lines, and nothing
+    /// else is written. An output start line refuses.
+    #[test]
+    fn output_select_1_writes_the_band_raw_samples_at_their_lines() {
+        let mut h = RecordingHost {
+            ram: vec![0x55; 0x2000],
+            ..Default::default()
+        };
+        h.ram[..16 * 64].copy_from_slice(&raw_samples());
+        let mut e = developing_recc();
+        let select = |line: u32| {
+            vec![
+                (0x08, 0x0062_0001),
+                (0x0c, 64 + 4),
+                (0x14, 64),
+                (0x18, 6 << 16 | 12),
+                (0x1c, line << 16),
+                (0x54, 0),
+                (0x70, 0x1000),
+                (0x80, 64),
+            ]
+        };
+        for line in [0, 6] {
+            assert_eq!(
+                recc_pass(&mut e, &mut h, &select(line)),
+                None,
+                "line {line}"
+            );
+        }
+        let raw = raw_samples();
+        for y in 0..12 {
+            let at = 0x1000 + y * 64;
+            assert_eq!(h.ram[at..at + 24], raw[64 + 4 + y * 64..][..24], "line {y}");
+            assert!(h.ram[at + 24..at + 64].iter().all(|&b| b == 0x55));
+        }
+        assert!(h.ram[0x1000 + 12 * 64..].iter().all(|&b| b == 0x55));
+        for (word, value, message) in [
+            (0x54, 2 << 16, "output line 2"),
+            (0x80, 48, "pitch 64 -> 48"),
+        ] {
+            let mut words = select(0);
+            words.push((word, value));
+            let refusal = recc_pass(&mut e, &mut h, &words);
+            assert!(
+                refusal.as_deref().is_some_and(|r| r.contains(message)),
+                "{refusal:?}"
+            );
+        }
+    }
+
+    /// A band read from the RAW a select 1 pass wrote elsewhere takes the
+    /// X-Trans site of the samples' source, not of the address it reads;
+    /// after the copy, the address is the RAW again.
+    #[test]
+    fn a_band_from_the_select_1_output_takes_its_source_site() {
+        let mut h = RecordingHost {
+            ram: vec![0x55; 0x2000],
+            ..Default::default()
+        };
+        h.ram[..16 * 64].copy_from_slice(&raw_samples());
+        let mut e = developing_recc();
+        let select = [
+            (0x08, 0x0062_0001),
+            (0x0c, 4),
+            (0x14, 64),
+            (0x18, 7 << 16 | 12),
+            (0x1c, 0),
+            (0x54, 0),
+            (0x70, 0x1000),
+            (0x80, 64),
+        ];
+        assert_eq!(recc_pass(&mut e, &mut h, &select), None);
+        // Line 1 of the select 1 output: RAW line 1, sample 2.
+        let band = [
+            (0x08, 0x0062_0000),
+            (0x0c, 0x1000 + 64),
+            (0x14, 64),
+            (0x18, 6 << 16 | 12),
+            (0x1c, 0),
+            (0x54, 0),
+            (0x70, 0x1800),
+            (0x80, 48),
+        ];
+        let developed = |site| develop(&h.ram[0x1040..], 64, 6, 12, site, None).unwrap();
+        // Source site (5 + 1, 1 + 2); the address alone, 0x1040 into the
+        // RAW, would give (5 + 65, 1 + 0).
+        let (source, address) = (developed((0, 3)), developed((4, 1)));
+        assert_ne!(source, address);
+        assert_eq!(recc_pass(&mut e, &mut h, &band), None);
+        for (y, row) in source.iter().enumerate() {
+            assert_eq!(h.ram[0x1800 + y * 48..][..24], row[..], "line {y}");
+        }
+        let copy = [
+            (0x08, 2),
+            (0x3c, 0x1800),
+            (0x4c, 48),
+            (0x50, 1 << 16 | 12),
+            (0x70, 0x1f00),
+        ];
+        assert_eq!(recc_pass(&mut e, &mut h, &copy), None);
+        assert_eq!(recc_pass(&mut e, &mut h, &band), None);
+        for (y, row) in address.iter().enumerate() {
+            assert_eq!(h.ram[0x1800 + y * 48..][..24], row[..], "line {y}");
+        }
+    }
+
     #[test]
     fn only_a_developing_recc_writes_and_only_from_the_declared_raw() {
         let mut h = RecordingHost {
@@ -1747,6 +2039,8 @@ mod tests {
         };
         for (words, expected) in [
             (with(0x08, 0x0040_2000), "mode 0x402000"),
+            (with(0x08, 0x0062_0002), "mode 0x620002"),
+            (with(0x08, 0x0062_0003), "mode 0x620003"),
             (with(0x1c, 4), "column"),
             (with(0x14, 66), "not in the declared RAW"),
             (with(0x18, 4 << 16 | 12), "Unsupported"),
@@ -1864,6 +2158,98 @@ mod tests {
             assert_eq!(y0l2_sample(row, x, 1)[0], y0l2_sample(row, x, 0)[0]);
             assert_eq!(y0l2_sample(row, x, 1)[0], (20 + x + 1) as u16);
         }
+    }
+
+    /// A 12 x 2 picture of 10-bit 4:2:2 lines (format 1, pitch 32: two
+    /// groups of six pixels a line): luma 100y + 37x + 3, Cb 600 + pair,
+    /// Cr 800 + line.
+    fn packed10_picture() -> Vec<u8> {
+        let mut bytes = vec![0; 2 * 32];
+        for y in 0..2 {
+            for group in 0..2 {
+                let luma = |i: usize| (100 * y + 37 * (group * 6 + i) + 3) as u32;
+                let cb = |pair: usize| (600 + group * 3 + pair) as u32;
+                let cr = 800 + y as u32;
+                let samples = [
+                    cb(0),
+                    luma(0),
+                    cr,
+                    luma(1),
+                    cb(1),
+                    luma(2),
+                    cr,
+                    luma(3),
+                    cb(2),
+                    luma(4),
+                    cr,
+                    luma(5),
+                ];
+                for (k, word) in samples.chunks(3).enumerate() {
+                    let word = word[0] | word[1] << 10 | word[2] << 20;
+                    bytes[y * 32 + group * 16 + k * 4..][..4].copy_from_slice(&word.to_le_bytes());
+                }
+            }
+        }
+        bytes
+    }
+
+    /// A format 1 source: to packed 8-bit lines (0x101, samples >> 2) and
+    /// to Y0L2 (0x131, the 10 bits kept); a pitch shorter than its
+    /// ceil(width / 6) x 16 bytes refuses.
+    #[test]
+    fn format_1_reads_10_bit_4_2_2_lines() {
+        let mut h = RecordingHost {
+            ram: vec![0; 0x1000],
+            ..Default::default()
+        };
+        h.ram[..64].copy_from_slice(&packed10_picture());
+        let mut e = Engine::new(Kind::Resz, RESZ, RESZ_IRQ, 20)
+            .unwrap()
+            .computing()
+            .unwrap();
+        let mut run = |h: &mut RecordingHost, format: u32, spitch: u32, output: u32| {
+            let mut words = job(
+                (0x0001_000b, 0x0001_000b),
+                (0x1000, 0x1000),
+                (0, spitch),
+                (output, 64),
+            );
+            words[0] = (0x008, format);
+            let refusal = resize_job(&mut e, h, &words);
+            let mut cx = Cx::new(h, 0, 0, 0);
+            e.write(&mut cx, RESZ + 0x10c, 4, 1);
+            refusal
+        };
+        let luma = |x: usize, y: usize| (100 * y + 37 * x + 3) as u16;
+        // 0x101: packed lines, each sample narrowed by >> 2.
+        assert_eq!(run(&mut h, 0x101, 32, 0x400), None);
+        for y in 0..2 {
+            let line = &h.ram[0x400 + y * 64..][..24];
+            for x in 0..12 {
+                assert_eq!(u16::from(line[x / 2 * 4 + x % 2]), luma(x, y) >> 2);
+            }
+            for pair in 0..6 {
+                assert_eq!(
+                    line[pair * 4 + 2..][..2],
+                    [((600 + pair) >> 2) as u8, ((800 + y) >> 2) as u8]
+                );
+            }
+        }
+        // 0x131: one Y0L2 row, every luma and the blocks' chroma kept.
+        assert_eq!(run(&mut h, 0x131, 32, 0x800), None);
+        for x in 0..12 {
+            for y in 0..2 {
+                let [l, cb, cr] = y0l2_sample(&h.ram[0x800..], x, y);
+                assert_eq!(l, luma(x, y));
+                assert_eq!((cb, cr), (600 + x as u16 / 2, 800));
+            }
+        }
+        // 12 pixels need 32 bytes a line.
+        let refusal = run(&mut h, 0x101, 24, 0xc00);
+        assert!(
+            refusal.as_deref().is_some_and(|r| r.contains("pitch 24")),
+            "{refusal:?}"
+        );
     }
 
     /// A 4K movie band: 6 lines of 6 pixels from 8 RAW samples a line (the
@@ -2018,15 +2404,18 @@ mod tests {
         developing_recc().firmware_color().unwrap()
     }
 
-    /// RECC's color pages: any word, any value, read back and kept by a
-    /// checkpoint; the pages between them are not RECC's.
+    /// RECC's control page and five parameter pages: any word, any value, read
+    /// back and kept by a checkpoint.
     #[test]
-    fn recc_owns_its_two_color_pages_and_reads_back_every_word() {
+    fn recc_owns_its_control_page_and_five_parameter_pages() {
         let mut e = Engine::new(Kind::Recc, RECC, RECC_IRQ, 20).unwrap();
         assert_eq!(
             e.windows(),
             [
                 (RECC, RECC + 0x1000),
+                (RECC + 0x1000, RECC + 0x2000),
+                (RECC + 0x2000, RECC + 0x3000),
+                (RECC + 0x3000, RECC + 0x4000),
                 (RECC + 0x4000, RECC + 0x5000),
                 (RECC + 0x5000, RECC + 0x6000)
             ]
@@ -2035,6 +2424,7 @@ mod tests {
         assert_eq!(resz.windows(), [(RESZ, RESZ + 0x1000)]);
         let mut h = RecordingHost::default();
         for (o, v) in [
+            (0x1000, 0x0102_0304),
             (0x4000, u32::MAX),
             (0x4204, 0x1fb8_041b),
             (0x5ffc, 0x1234_5678),
@@ -2048,7 +2438,7 @@ mod tests {
         other.restore(&e.save()).unwrap();
         let mut cx = Cx::new(&mut h, 0, 0, 0);
         assert_eq!(other.read(&mut cx, RECC + 0x5ffc, 4), 0x1234_5678);
-        for o in [0x1000, 0x3ffc, 0x6000] {
+        for o in [0x6000, 0x8000] {
             let mut cx = Cx::new(&mut h, 0, 0, 0);
             e.read(&mut cx, RECC + o, 4);
             assert!(cx.refusal().is_some(), "+{o:#x}");
@@ -2107,6 +2497,181 @@ mod tests {
                 .is_some_and(|r| r.contains("not programmed")),
             "{refusal:?}"
         );
+    }
+
+    /// With the white balance, a band develops with the channel gains its
+    /// tone page holds when the pass ends, relative to the declared ones.
+    #[test]
+    fn a_white_balanced_recc_develops_its_bands_with_its_programmed_gains() {
+        let raw = raw_samples();
+        let (tone, ycbcr) = color_pages();
+        let reference = [9149, 4822, 9309];
+        // An incandescent preset's gains: red lower, blue higher.
+        let gains = [(0x088, 4822 << 16 | 5652), (0x08c, 13013)];
+        let mut programmed: BTreeMap<u64, u32> = tone.iter().copied().collect();
+        programmed.extend(gains);
+        let color =
+            FirmwareColor::from_words(&programmed, &ycbcr.iter().copied().collect()).unwrap();
+        let plain = develop_firmware(&raw[64 + 4..], 64, 6, 12, (0, 3), &color).unwrap();
+        let color = color.with_white_balance(&programmed, reference).unwrap();
+        let balanced = develop_firmware(&raw[64 + 4..], 64, 6, 12, (0, 3), &color).unwrap();
+        assert_ne!(balanced, plain);
+        let balancing = || {
+            firmware_color_recc()
+                .firmware_white_balance(reference)
+                .unwrap()
+        };
+        // Gains programmed: the balanced band. Gains absent, or the option
+        // absent: the plain firmware color.
+        for (mut e, written, rows) in [
+            (balancing(), true, &balanced),
+            (balancing(), false, &plain),
+            (firmware_color_recc(), true, &plain),
+        ] {
+            let mut h = RecordingHost {
+                ram: vec![0; 0x2000],
+                ..Default::default()
+            };
+            h.ram[..16 * 64].copy_from_slice(&raw);
+            program_color_pages(&mut e, &mut h);
+            if written {
+                for (o, v) in gains {
+                    let mut cx = Cx::new(&mut h, 0, 0, 0);
+                    e.write(&mut cx, RECC + 0x4000 + o, 4, v.into());
+                }
+            }
+            assert_eq!(recc_pass(&mut e, &mut h, &band(0)), None);
+            for (y, row) in rows.iter().enumerate() {
+                let at = 0x1000 + (2 + y) * 48 + 8;
+                assert_eq!(h.ram[at..at + 24], row[..], "band line {y}");
+            }
+        }
+        // The option needs the firmware color and a nonzero reference.
+        let error = developing_recc().firmware_white_balance(reference).err();
+        assert!(error.is_some_and(|e| e.contains("needs the firmware color")));
+        let error = firmware_color_recc()
+            .firmware_white_balance([9149, 0, 9309])
+            .err();
+        assert!(error.is_some_and(|e| e.contains("is zero")));
+    }
+
+    /// With the luma bands, a band develops with the bands its YCbCr page
+    /// holds when the pass ends.
+    #[test]
+    fn a_luma_banded_recc_develops_its_bands_with_its_programmed_bands() {
+        let raw = raw_samples();
+        let (tone, ycbcr) = color_pages();
+        // PROVIA's bounds and bands (slope low, gain high).
+        let bands = [
+            (0x258, 64 | 128 << 8 | 192 << 16 | 230 << 24),
+            (0x25c, 208 << 16 | 128),
+            (0x260, 224 << 16 | 64),
+            (0x264, 256 << 16),
+            (0x268, 304 << 16 | (-64_i32 as u32 & 0x7ff)),
+            (0x26c, 476 << 16 | (-256_i32 as u32 & 0x7ff)),
+        ];
+        let mut programmed: BTreeMap<u64, u32> = ycbcr.iter().copied().collect();
+        programmed.extend(bands);
+        let color =
+            FirmwareColor::from_words(&tone.iter().copied().collect(), &programmed).unwrap();
+        let plain = develop_firmware(&raw[64 + 4..], 64, 6, 12, (0, 3), &color).unwrap();
+        let color = color.with_luma_bands(&programmed);
+        let banded = develop_firmware(&raw[64 + 4..], 64, 6, 12, (0, 3), &color).unwrap();
+        assert_ne!(banded, plain);
+        let banding = || firmware_color_recc().firmware_luma_bands().unwrap();
+        // Bands programmed: the banded band. Bands absent, or the option
+        // absent: the plain firmware color.
+        for (mut e, written, rows) in [
+            (banding(), true, &banded),
+            (banding(), false, &plain),
+            (firmware_color_recc(), true, &plain),
+        ] {
+            let mut h = RecordingHost {
+                ram: vec![0; 0x2000],
+                ..Default::default()
+            };
+            h.ram[..16 * 64].copy_from_slice(&raw);
+            program_color_pages(&mut e, &mut h);
+            if written {
+                for (o, v) in bands {
+                    let mut cx = Cx::new(&mut h, 0, 0, 0);
+                    e.write(&mut cx, RECC + 0x5000 + o, 4, v.into());
+                }
+            }
+            assert_eq!(recc_pass(&mut e, &mut h, &band(0)), None);
+            for (y, row) in rows.iter().enumerate() {
+                let at = 0x1000 + (2 + y) * 48 + 8;
+                assert_eq!(h.ram[at..at + 24], row[..], "band line {y}");
+            }
+        }
+        // The option needs the firmware color.
+        let error = developing_recc().firmware_luma_bands().err();
+        assert!(error.is_some_and(|e| e.contains("need the firmware color")));
+    }
+
+    /// With the chroma matrix, a band develops with the 2x2 chroma matrix its
+    /// YCbCr page holds and switches on when the pass ends.
+    #[test]
+    fn a_chroma_matrix_recc_develops_its_bands_with_its_programmed_matrix() {
+        let raw = raw_samples();
+        let (tone, ycbcr) = color_pages();
+        // PROVIA's switches (bit 4 on) and matrix (own gain low, cross term
+        // high).
+        let halves = |lo: i32, hi: i32| (lo as u32 & 0x1fff) | (hi as u32 & 0x1fff) << 16;
+        let matrix = [
+            (0x200, 0x3000_1515),
+            (0x238, halves(1109, -31)),
+            (0x23c, halves(1454, 111)),
+        ];
+        let mut programmed: BTreeMap<u64, u32> = ycbcr.iter().copied().collect();
+        programmed.extend(matrix);
+        let color =
+            FirmwareColor::from_words(&tone.iter().copied().collect(), &programmed).unwrap();
+        let plain = develop_firmware(&raw[64 + 4..], 64, 6, 12, (0, 3), &color).unwrap();
+        let color = color.with_chroma_matrix(&programmed);
+        let mixed = develop_firmware(&raw[64 + 4..], 64, 6, 12, (0, 3), &color).unwrap();
+        assert_ne!(mixed, plain);
+        // A monochrome film's switches and zero matrix: the engine keeps no
+        // zero word, and the band develops with neutral chroma.
+        let mono = [(0x200, 0x3000_1515), (0x238, 0), (0x23c, 0)];
+        let mut zero: BTreeMap<u64, u32> = ycbcr.iter().copied().collect();
+        zero.extend(mono);
+        let color = FirmwareColor::from_words(&tone.iter().copied().collect(), &zero)
+            .unwrap()
+            .with_chroma_matrix(&zero);
+        let grey = develop_firmware(&raw[64 + 4..], 64, 6, 12, (0, 3), &color).unwrap();
+        for row in &grey {
+            let (pixels, _) = row.as_chunks::<4>();
+            assert!(pixels.iter().all(|p| p[2] == 128 && p[3] == 128));
+        }
+        let mixing = || firmware_color_recc().firmware_chroma_matrix().unwrap();
+        // Matrix programmed: the mixed band; a zero one: the grey band. No
+        // switch, or the option absent: the plain firmware color.
+        for (mut e, written, rows) in [
+            (mixing(), &matrix[..], &mixed),
+            (mixing(), &mono[..], &grey),
+            (mixing(), &[][..], &plain),
+            (firmware_color_recc(), &matrix[..], &plain),
+        ] {
+            let mut h = RecordingHost {
+                ram: vec![0; 0x2000],
+                ..Default::default()
+            };
+            h.ram[..16 * 64].copy_from_slice(&raw);
+            program_color_pages(&mut e, &mut h);
+            for &(o, v) in written {
+                let mut cx = Cx::new(&mut h, 0, 0, 0);
+                e.write(&mut cx, RECC + 0x5000 + o, 4, v.into());
+            }
+            assert_eq!(recc_pass(&mut e, &mut h, &band(0)), None);
+            for (y, row) in rows.iter().enumerate() {
+                let at = 0x1000 + (2 + y) * 48 + 8;
+                assert_eq!(h.ram[at..at + 24], row[..], "band line {y}");
+            }
+        }
+        // The option needs the firmware color.
+        let error = developing_recc().firmware_chroma_matrix().err();
+        assert!(error.is_some_and(|e| e.contains("needs the firmware color")));
     }
 
     #[test]

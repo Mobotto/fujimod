@@ -3,13 +3,14 @@ import type { JSX } from '@solidjs/web';
 import { getRequestEvent, HydrationScript } from '@solidjs/web';
 import { pageMetadata, siteOrigin } from './page-metadata';
 import { featureMedia } from './home/feature-media';
+import { renderedErrorStatus } from './error-pages/routes';
 export default function Document(props: { children: JSX.Element; developmentEntry?: string }) {
   const path = new URL(getRequestEvent()?.request.url ?? window.location.href).pathname;
   const bug = /^\/bug(?:\/|$)/.test(path);
   const metadata = pageMetadata(path);
   const preview = path === '/' ? featureMedia()('shape_aspect_item') : undefined;
   return (
-    <html lang="en">
+    <html lang="en" data-error={renderedErrorStatus(path)}>
       <head>
         {/* The client never walks <head>: browser extensions add nodes to it before
             the page hydrates, and a positional walk over them stops hydration. */}
@@ -20,7 +21,7 @@ export default function Document(props: { children: JSX.Element; developmentEntr
           <meta name="description" content={metadata.description} />
           <link rel="canonical" href={metadata.canonical} />
           <meta property="og:type" content="website" />
-          <meta property="og:site_name" content="FujiMod" />
+          <meta property="og:site_name" content="Fujimod" />
           <meta property="og:title" content={metadata.title} />
           <meta property="og:description" content={metadata.description} />
           <meta property="og:url" content={metadata.canonical} />
@@ -39,7 +40,7 @@ export default function Document(props: { children: JSX.Element; developmentEntr
                 <meta property="og:image:height" content="480" />
                 <meta
                   property="og:image:alt"
-                  content="FujiMod’s 65:24 XPan crop with a 50% darkened surround."
+                  content="Fujimod’s 65:24 XPan crop with a 50% darkened surround."
                 />
                 <meta
                   name="twitter:image"
@@ -47,7 +48,7 @@ export default function Document(props: { children: JSX.Element; developmentEntr
                 />
                 <meta
                   name="twitter:image:alt"
-                  content="FujiMod’s 65:24 XPan crop with a 50% darkened surround."
+                  content="Fujimod’s 65:24 XPan crop with a 50% darkened surround."
                 />
               </>
             )}
@@ -56,6 +57,8 @@ export default function Document(props: { children: JSX.Element; developmentEntr
           <Show when={import.meta.env.DEV && !bug}>
             <meta name="fujimod-local-reports" content="/__simulator-reports" />
             <script src="/__simulator-reports.js" />
+          </Show>
+          <Show when={(import.meta.env.DEV || import.meta.env.MODE === 'local-preview') && !bug}>
             <script src="/__browser-diagnostics.js" />
           </Show>
           <title>{metadata.title}</title>

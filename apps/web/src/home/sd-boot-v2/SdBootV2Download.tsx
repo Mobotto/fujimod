@@ -55,6 +55,13 @@ export function SdBootV2Download(props: { release?: LoadedRelease; catalog: read
   const included = createMemo(
     () => recipes().filter((recipe) => !excluded().has(recipe.path)).length,
   );
+  const [recipeToggle, setRecipeToggle] = createSignal<HTMLInputElement>();
+  createEffect(
+    () => [recipeToggle(), included() > 0 && included() < recipes().length] as const,
+    ([input, mixed]) => {
+      if (input) input.indeterminate = mixed;
+    },
+  );
   const loaded = createMemo(() => {
     const map = new Map<string, SdBootV2Release>();
     for (const [id, value] of releases()) if (!(value instanceof Error)) map.set(id, value);
@@ -78,6 +85,13 @@ export function SdBootV2Download(props: { release?: LoadedRelease; catalog: read
       .catch((reason: unknown) => Error(shownError(reason)))
       .then((value) => setReleases((map) => new Map(map).set(camera.id, value)));
   }
+  let preselected = false;
+  createEffect(cameras, (list) => {
+    if (preselected || !list.length) return;
+    preselected = true;
+    const x70 = list.find((camera) => camera.model === 'X70');
+    if (x70) choose(x70, true);
+  });
   function setExcluded(paths: readonly string[], value: boolean) {
     setExcludedPaths((set) => {
       const next = new Set(set);
@@ -96,7 +110,7 @@ export function SdBootV2Download(props: { release?: LoadedRelease; catalog: read
     try {
       const zip = await buildCard(plan().files, {
         assetBase: release.assetBase,
-        progress: (done, total) => setProgress(`${done} of ${total} files`),
+        progress: (done, total) => setProgress(`${formatBytes(done)} of ${formatBytes(total)}`),
       });
       downloadBlob(zip, `fujimod-sd-card-${release.release}.zip`);
       reportDownload({ release: release.release, kind: 'sd-card', cameras: chosen().length });
@@ -140,7 +154,7 @@ export function SdBootV2Download(props: { release?: LoadedRelease; catalog: read
                     onChange={(event) => choose(camera(), event.currentTarget.checked)}
                   />
                   <span>{camera().model}</span>
-                  <small>{camera().version}</small>
+                  <small>Requires firmware {camera().version}</small>
                 </label>
               )}
             </For>
@@ -152,14 +166,7 @@ export function SdBootV2Download(props: { release?: LoadedRelease; catalog: read
               <input
                 type="checkbox"
                 checked={included() === recipes().length}
-                ref={(input) =>
-                  createEffect(
-                    () => included() > 0 && included() < recipes().length,
-                    (mixed) => {
-                      input.indeterminate = mixed;
-                    },
-                  )
-                }
+                ref={setRecipeToggle}
                 onChange={(event) =>
                   setExcluded(
                     recipes().map((recipe) => recipe.path),
@@ -170,25 +177,38 @@ export function SdBootV2Download(props: { release?: LoadedRelease; catalog: read
               <span>Recipes</span>
               <small>{recipes().length}</small>
             </label>
-            <details>
-              <summary>Choose recipes</summary>
-              <div class="home-recipe-list">
-                <For each={recipes()}>
-                  {(recipe) => (
-                    <label>
-                      <input
-                        type="checkbox"
-                        checked={!excluded().has(recipe.path)}
-                        onChange={(event) =>
-                          setExcluded([recipe.path], !event.currentTarget.checked)
-                        }
-                      />
+            <div class="home-recipe-list">
+              <For each={recipes()}>
+                {(recipe) => (
+                  <label>
+                    <input
+                      type="checkbox"
+                      checked={!excluded().has(recipe.path)}
+                      onChange={(event) => setExcluded([recipe.path], !event.currentTarget.checked)}
+                    />
+                    <span class="home-recipe">
                       <span>{recipe.title ?? recipe.path.split('/').at(-1)}</span>
-                    </label>
-                  )}
-                </For>
-              </div>
-            </details>
+                      <Show when={recipe.author}>
+                        {(author) => (
+                          <Show when={recipe.source} fallback={<small>{author()}</small>}>
+                            {(source) => (
+                              <a
+                                class="sd-source"
+                                href={source()}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                              >
+                                {author()}
+                              </a>
+                            )}
+                          </Show>
+                        )}
+                      </Show>
+                    </span>
+                  </label>
+                )}
+              </For>
+            </div>
           </fieldset>
         </Show>
       </div>
@@ -206,8 +226,8 @@ export function SdBootV2Download(props: { release?: LoadedRelease; catalog: read
           Fujimod.
         </p>
         <p>
-          Fujimod is not approved or endorsed by Fujifilm in any way, and using it will probably void
-          your warranty. We are not responsible for any damages to your camera.
+          Fujimod is not approved or endorsed by Fujifilm in any way, and using it will probably
+          void your warranty. We are not responsible for any damages to your camera.
         </p>
       </div>
       <Show when={installing()}>

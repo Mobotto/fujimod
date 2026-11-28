@@ -1,11 +1,11 @@
 //! Counted R-profile execution over the pinned Unicorn accelerator.
 //! The owner supplies physical backing and interrupt pins; devices never see
 //! translation metadata or the processor's architectural state.
+use crate::Core as UnicornCore;
 use crate::{
     accounting::{Accounting, Span},
     memory::{Memory, OwnerBarrierLease},
 };
-use crate::Core as UnicornCore;
 use fujimod_emulator_cpu::memory::Backing;
 use fujimod_emulator_cpu::*;
 use std::cell::{Cell, RefCell, UnsafeCell};
@@ -883,7 +883,7 @@ impl Execution {
         let word = u32::from_le_bytes(bytes);
         let cpsr = self.scalar(arm::CPSR)?;
         let thumb = self.thumb.get();
-        if !thumb && self.execute_loop(address, word)? {
+        if self.execute_loop(address, word)? {
             return Ok(());
         }
         let condition = if thumb {
@@ -1231,8 +1231,8 @@ impl crate::memory::CodeOwner for Execution {
     fn watch_code(&self, address: u64, bytes: u64) -> Result<(), String> {
         self.cpu.watch_stores(address, bytes)
     }
-    fn invalidate_code_page(&self, address: u64) -> Result<(), String> {
-        self.cpu.invalidate_code(Some((address, address + 4096)))
+    fn invalidate_backing_page(&self, backing_page: usize) -> Result<(), String> {
+        self.cpu.invalidate_backing(backing_page, 4096)
     }
     fn prepare_code_write(&self) -> Result<(), String> {
         self.prepare_flush()

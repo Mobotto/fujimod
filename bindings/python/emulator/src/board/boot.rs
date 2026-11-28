@@ -25,7 +25,9 @@ impl<'a> Owner<'a> {
     }
     fn run(mut self, limit: u64) -> PyResult<String> {
         if self.thread != thread::current().id() {
-            return Err(error("session execution moved from its owner thread".into()));
+            return Err(error(
+                "session execution moved from its owner thread".into(),
+            ));
         }
         boot()?
             .to_rec(unsafe { self.session.as_mut() }, limit)
@@ -33,16 +35,55 @@ impl<'a> Owner<'a> {
     }
 }
 
+/// The most bytes a host may read from a graph session's RAM.
+fn graph_read_limit(session: &fujimod_emulator_session::Session) -> PyResult<usize> {
+    let graph: factory::Graph = serde_json::from_value(session.definition["execution"].clone())
+        .map_err(|e| error(e.to_string()))?;
+    graph
+        .ram
+        .iter()
+        .map(|r| r.size)
+        .chain(
+            graph
+                .processors
+                .iter()
+                .filter_map(|p| p.rprofile.clone())
+                .flat_map(|p| [p.tcm.atcm.bytes, p.tcm.btcm.bytes]),
+        )
+        .try_fold(0usize, |sum, n| {
+            sum.checked_add(n)
+                .ok_or_else(|| error("declared RAM extent overflows".into()))
+        })
+}
+
+/// The measured power-on RAM byte: a body's own measurement, else its
+/// processor's DRAM region.
+fn declared_power_on_ram_fill(definition: &serde_json::Value) -> Option<u8> {
+    let reference = &definition["resolved"]["reference"];
+    let body = reference["body"]["power_on_ram_fill"]["byte"].as_u64();
+    let soc = reference["soc"]["memory_regions"]
+        .as_array()
+        .and_then(|regions| {
+            regions
+                .iter()
+                .filter(|region| region["kind"] == "dram")
+                .find_map(|region| region["power_on_ram_fill"]["byte"].as_u64())
+        });
+    body.or(soc).and_then(|value| u8::try_from(value).ok())
+}
+
 #[pymethods]
 impl Board {
     #[staticmethod]
-    #[pyo3(signature=(*, configuration_id, update, boot_rom=None, card_image=None, card_files=Vec::new(), scene=None, overlays=Vec::new(), nand=None, settings=None, clock_seconds_2000=None, preferred_languages=Vec::new(), camera=None, access_point=None, capability_reply=None, engine=None, manifest=None, application_plan=None, discovery=false, quantum=None, instruction_rate=None))]
+    #[pyo3(signature=(*, configuration_id, update, boot_rom=None, card_image=None, card_files=Vec::new(), second_card_image=None, second_card_files=Vec::new(), scene=None, overlays=Vec::new(), nand=None, settings=None, clock_seconds_2000=None, preferred_languages=Vec::new(), camera=None, access_point=None, capability_reply=None, camera_settings=std::collections::BTreeMap::new(), flash_seeds=Vec::new(), engine=None, manifest=None, application_plan=None, discovery=false, quantum=None, instruction_rate=None))]
     fn from_inputs(
         configuration_id: String,
         update: PathBuf,
         boot_rom: Option<PathBuf>,
         card_image: Option<PathBuf>,
         card_files: Vec<(String, PathBuf)>,
+        second_card_image: Option<PathBuf>,
+        second_card_files: Vec<(String, PathBuf)>,
         scene: Option<PathBuf>,
         overlays: Vec<String>,
         nand: Option<PathBuf>,
@@ -52,6 +93,8 @@ impl Board {
         camera: Option<PathBuf>,
         access_point: Option<String>,
         capability_reply: Option<Vec<u8>>,
+        camera_settings: std::collections::BTreeMap<String, String>,
+        flash_seeds: Vec<(u64, PathBuf)>,
         engine: Option<String>,
         manifest: Option<PathBuf>,
         application_plan: Option<PathBuf>,
@@ -61,55 +104,46 @@ impl Board {
     ) -> PyResult<Self> {
         let opened = boot()?
             .open(Inputs {
-            configuration_id,
-            overlays,
-            update,
-            boot_rom,
-            card_image,
-            card_files,
-            scene,
-            nand,
-            settings,
-            clock_seconds_2000,
-            preferred_languages,
-            camera,
-            access_point,
-            capability_reply,
-            engine,
-            manifest,
-            application_plan,
-            discovery,
-            quantum,
-            instruction_rate,
+                configuration_id,
+                overlays,
+                update,
+                boot_rom,
+                card_image,
+                card_files,
+                second_card_image,
+                second_card_files,
+                scene,
+                nand,
+                settings,
+                clock_seconds_2000,
+                preferred_languages,
+                camera,
+                access_point,
+                capability_reply,
+                camera_settings,
+                flash_seeds,
+                engine,
+                manifest,
+                application_plan,
+                discovery,
+                quantum,
+                instruction_rate,
             })
             .map_err(error)?;
         let (backend, read_limit) = match opened {
             Opened::Graph(session) => {
-                let graph: factory::Graph = serde_json::from_value(session.definition["execution"].clone())
-                    .map_err(|e| error(e.to_string()))?;
-                let read_limit = graph
-                    .ram
-                    .iter()
-                    .map(|r| r.size)
-                    .chain(
-                        graph
-                            .processors
-                            .iter()
-                            .filter_map(|p| p.rprofile.clone())
-                            .flat_map(|p| [p.tcm.atcm.bytes, p.tcm.btcm.bytes]),
-                    )
-                    .try_fold(0usize, |sum, n| {
-                        sum.checked_add(n)
-                            .ok_or_else(|| error("declared RAM extent overflows".into()))
-                    })?;
-                (Backend::Graph(session), read_limit)
+                let read_limit = graph_read_limit(&session)?;
+                return Ok(Self::from_graph_session(*session, read_limit));
             }
-            Opened::Xp4(session) => {
-                let read_limit = session.ram_bytes();
-                (Backend::Xp4(session), read_limit)
-            }
-            Opened::Xp5 {session, inputs, read_limit} => (
-                Backend::Xp5(Box::new(super::xp5::Opened {session, inputs})),
+            Opened::Xp5 {
+                session,
+                inputs,
+                read_limit,
+            } => (
+                Backend::Xp5(Box::new(super::xp5::Opened {
+                    session: *session,
+                    inputs: *inputs,
+                })),
                 read_limit,
             ),
         };
@@ -127,21 +161,59 @@ impl Board {
     }
     #[getter]
     fn boot_quantum(&self) -> PyResult<usize> {
-        if let Some(Backend::Xp4(session)) = &self.backend {
-            return session.catalog_quantum()
-                .ok_or_else(|| error("board was not constructed from boot inputs".into()));
-        }
         self.session()?.definition["quantum"]
             .as_u64()
             .and_then(|v| v.try_into().ok())
             .ok_or_else(|| error("board was not constructed from boot inputs".into()))
     }
-    /// The byte the SoC's RAM holds at power-on, or None when the SoC
-    /// declares none (RAM then starts zeroed).
+    /// Applied seed offsets and lengths, without file names or content.
+    #[getter]
+    fn flash_seed_ranges(&self) -> PyResult<Vec<(u64, usize)>> {
+        let Some(seeds) = self.session()?.definition.get("flash_seeds") else {
+            return Ok(Vec::new());
+        };
+        let seeds: Vec<(u64, usize, String)> =
+            serde_json::from_value(seeds.clone()).map_err(|failure| error(failure.to_string()))?;
+        Ok(seeds
+            .into_iter()
+            .map(|(offset, size, _)| (offset, size))
+            .collect())
+    }
+    /// The byte this board's DRAM holds at power-on, or None when no camera
+    /// measured one (RAM then starts zeroed).
     #[getter]
     fn power_on_ram_fill(&self) -> PyResult<Option<u8>> {
-        let hardware = &self.session()?.definition["resolved"]["reference"]["soc"]["hardware"];
-        Ok(hardware["power_on_ram_fill"].as_u64().and_then(|v| u8::try_from(v).ok()))
+        Ok(declared_power_on_ram_fill(&self.session()?.definition))
+    }
+    /// The catalog run configuration this board was prepared from.
+    #[getter]
+    fn configuration_id(&self) -> PyResult<Option<String>> {
+        Ok(self
+            .session()?
+            .definition
+            .get("configuration_id")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned))
+    }
+    /// The catalog overlays this board was prepared with.
+    #[getter]
+    fn overlays(&self) -> PyResult<Option<Vec<String>>> {
+        let Some(overlays) = self.session()?.definition.get("overlays") else {
+            return Ok(None);
+        };
+        let Some(overlays) = overlays.as_array() else {
+            return Err(error("board overlays are not a list".into()));
+        };
+        overlays
+            .iter()
+            .map(|overlay| {
+                overlay
+                    .as_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| error("board overlay is not a string".into()))
+            })
+            .collect::<PyResult<Vec<_>>>()
+            .map(Some)
     }
     #[pyo3(signature=(instruction_limit=2_000_000_000))]
     fn boot_to_rec(&mut self, py: Python<'_>, instruction_limit: u64) -> PyResult<String> {
@@ -154,9 +226,15 @@ impl Board {
         let result = py.detach(move || owner.run(instruction_limit));
         // Cold reconstruction replaces the CPUs and their hooks. Memory
         // watch records remain available with an incomplete-observation error.
-        if self.function_watch.as_ref().is_some_and(|watch| !watch.is_live()) {
+        if self
+            .function_watch
+            .as_ref()
+            .is_some_and(|watch| !watch.is_live())
+        {
             self.function_watch.take();
-            return Err(error("boot restarted while a function watch was active".into()));
+            return Err(error(
+                "boot restarted while a function watch was active".into(),
+            ));
         }
         result
     }

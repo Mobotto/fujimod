@@ -1,4 +1,3 @@
-use fujimod_catalog_configuration::RunEngine;
 use super::bus::{Bus, Mode};
 use super::factory::{Graph, MemoryMap, Options, Processor, Ram};
 use super::memory::BusMapping;
@@ -7,6 +6,7 @@ use super::preservation::{
     PreservationViolation, ProtectedRanges,
 };
 use super::*;
+use fujimod_catalog_configuration::RunEngine;
 use fujimod_emulator_cpu::{Model, Register, arm, timeline::Ratio};
 
 fn board(alias: bool) -> Board {
@@ -35,6 +35,7 @@ fn mapped_board(mappings: Vec<MemoryMap>, decoders: Vec<decoder::Decoder>) -> Bo
             model: Model::CortexR5F,
             registers: vec![(Register::Pc, 0x10000)],
             released: true,
+            parked_until_sgi: false,
             mprofile: None,
             rprofile: Some(Default::default()),
         }],
@@ -63,6 +64,7 @@ pub(super) fn two_core_board() -> Board {
                 model: Model::CortexR5F,
                 registers: vec![(Register::Pc, 0x10000)],
                 released: true,
+                parked_until_sgi: false,
                 mprofile: None,
                 rprofile: Some(Default::default()),
             },
@@ -70,6 +72,7 @@ pub(super) fn two_core_board() -> Board {
                 model: Model::CortexR5F,
                 registers: vec![(Register::Pc, 0x10000)],
                 released: true,
+                parked_until_sgi: false,
                 mprofile: None,
                 rprofile: Some(Default::default()),
             },
@@ -386,7 +389,7 @@ fn host_and_model_bus_writes_are_unverifiable() {
         let state = board.state.borrow();
         board
             .physical_memory
-            .write_dma(&board.cpus, &state.exclusive, 0x10088, &[7])
+            .write_dma(&board.cpus, &state.exclusive, 0x10088, &[7], |_, _| {})
             .unwrap();
     }
     let state = preservation.state();
@@ -517,7 +520,7 @@ fn empty_host_writes_stay_clean() {
         let state = board.state.borrow();
         board
             .physical_memory
-            .write_dma(&board.cpus, &state.exclusive, 0x10084, &[])
+            .write_dma(&board.cpus, &state.exclusive, 0x10084, &[], |_, _| {})
             .unwrap();
     }
     let state = preservation.state();

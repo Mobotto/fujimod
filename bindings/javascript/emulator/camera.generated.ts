@@ -68,10 +68,6 @@ declare class Camera {
      */
     static fromSnapshot(bytes: Uint8Array): Camera;
     history(): InputLog;
-    /**
-     * Queue a physical key edge at guest tick `at` (resolved bodies).
-     */
-    input(key: string, pressed: boolean, at: bigint): void;
     memoryRead(address: bigint, size: number): Uint8Array;
     /**
      * Power off and on again, holding `inputs` during the boot.
@@ -161,6 +157,10 @@ declare class Status {
     [Symbol.dispose](): void;
     readonly failed: boolean;
     readonly instructions: bigint;
+    /**
+     * Whether the modeled power controller is supplying the board.
+     */
+    readonly supplyOn: boolean;
     readonly ticks: bigint;
 }
 

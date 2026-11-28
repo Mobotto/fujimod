@@ -80,6 +80,8 @@ pub struct Memory {
     pub(super) observation: RefCell<Option<std::rc::Weak<RefCell<super::observation::Records>>>>,
     pub(super) preservation:
         RefCell<Option<std::rc::Weak<RefCell<super::preservation::PreservationRecords>>>>,
+    /// Passive `--watch-writes` ranges and notes; outside checkpoints and board state.
+    pub(super) write_watch: RefCell<Option<super::write_watch::Watch>>,
 }
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Checkpoint {
@@ -120,7 +122,10 @@ impl Memory {
             if a_base != b_base || a.len() != b.len() {
                 return Some(format!("regions[{index}]: base or length differs"));
             }
-            for page in 0..a.len().div_ceil(fujimod_emulator_cpu::memory::pages::PAGE_BYTES) {
+            for page in 0..a
+                .len()
+                .div_ceil(fujimod_emulator_cpu::memory::pages::PAGE_BYTES)
+            {
                 let (Some(x), Some(y)) = (a.page(page), b.page(page)) else {
                     return Some(format!("regions[{index}]: page {page} is missing"));
                 };
@@ -246,6 +251,17 @@ impl Memory {
             }
         }
         Ok(())
+    }
+    /// Flag processor writes from the first instruction on RAM that holds
+    /// `fill` everywhere, so keyframes never read pages the guest left
+    /// untouched. Boards whose processors cannot be observed keep reading
+    /// every page at their first keyframe.
+    pub(super) fn track_from_fill(&self, cpus: &[Rc<dyn Cpu>], fill: u8) {
+        if self.rearm(cpus).is_ok() {
+            for tracker in &self.trackers {
+                tracker.assume_uniform(fill);
+            }
+        }
     }
     pub(super) fn checkpoint(&self) -> Checkpoint {
         Checkpoint {
@@ -391,6 +407,7 @@ impl Memory {
             observation: Default::default(),
             preservation: Default::default(),
             continuation: Default::default(),
+            write_watch: Default::default(),
         })
     }
     pub(super) fn clear_preservation(
@@ -537,6 +554,33 @@ impl Memory {
         self.observe_transfer("host-read", address, bytes.len());
         Ok(())
     }
+    pub(super) fn host_bytes_equal(&self, address: u64, expected: &[u8]) -> Result<bool, String> {
+        let mut offset = 0;
+        let mut equal = true;
+        for chunk in self.chunks(address, expected.len(), Access::Host)? {
+            let (_, pointer, len) = chunk?;
+            // Physical backing is readable for the lifetime of the validated
+            // chunk and processors are stopped during host display capture.
+            let actual = unsafe { std::slice::from_raw_parts(pointer.as_ptr(), len) };
+            if actual != &expected[offset..offset + len] {
+                equal = false;
+                break;
+            }
+            offset += len;
+        }
+        self.observe_transfer("host-read", address, expected.len());
+        Ok(equal)
+    }
+    /// The physical (address, bytes) pieces of a bus range; an unmapped piece ends the list.
+    pub(super) fn physical_spans(&self, address: u64, bytes: usize) -> Vec<(u64, usize)> {
+        match self.chunks(address, bytes, Access::Host) {
+            Ok(chunks) => chunks
+                .map_while(Result::ok)
+                .map(|(physical, _, len)| (physical, len))
+                .collect(),
+            Err(_) => vec![],
+        }
+    }
     pub(super) fn read_dma(&self, address: u64, bytes: &mut [u8]) -> Result<(), String> {
         self.read(address, bytes, Access::Read)?;
         self.observe_transfer("model-bus-read", address, bytes.len());
@@ -550,9 +594,21 @@ impl Memory {
         bytes: &[u8],
         access: Access,
     ) -> Result<(), String> {
+        self.write_with_ranges(cpus, domain, address, bytes, access, |_, _| {})
+    }
+    fn write_with_ranges(
+        &self,
+        cpus: &[Rc<dyn Cpu>],
+        domain: &exclusive::Shared,
+        address: u64,
+        bytes: &[u8],
+        access: Access,
+        mut on_range: impl FnMut(u64, usize),
+    ) -> Result<(), String> {
         let mut offset = 0;
         for chunk in self.chunks(address, bytes.len(), access)? {
             let (physical, pointer, len) = chunk?;
+            on_range(physical, len);
             self.mark(pointer, len)?;
             unsafe {
                 std::ptr::copy_nonoverlapping(bytes.as_ptr().add(offset), pointer.as_ptr(), len);
@@ -590,13 +646,14 @@ impl Memory {
         domain: &exclusive::Shared,
         address: u64,
         bytes: &[u8],
+        on_range: impl FnMut(u64, usize),
     ) -> Result<(), String> {
         self.observe_preservation_write(
             super::preservation::PreservationBusSource::ModelBusWrite,
             address,
             bytes.len(),
         );
-        self.write(cpus, domain, address, bytes, Access::Write)?;
+        self.write_with_ranges(cpus, domain, address, bytes, Access::Write, on_range)?;
         self.observe_transfer("model-bus-write", address, bytes.len());
         if let Some(stops) = self
             .continuation

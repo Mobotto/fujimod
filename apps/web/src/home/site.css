@@ -79,9 +79,11 @@ footer a {
 .home-release {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(270px, 340px);
-  grid-template-areas: 'notes download';
+  grid-template-areas:
+    'title title'
+    'notes download';
   align-items: start;
-  gap: 64px;
+  gap: 0 64px;
   margin-bottom: 112px;
 }
 .home-release-notes {
@@ -91,16 +93,17 @@ footer a {
   line-height: 1.6;
   overflow-wrap: anywhere;
 }
-.home-release-notes h2 {
+.home-release-title {
+  grid-area: title;
   display: flex;
   flex-wrap: wrap;
   align-items: baseline;
   gap: 4px 12px;
-  margin: 0 0 12px;
+  margin: 0 0 16px;
   color: #eee;
   font-size: 22px;
 }
-.home-release-notes time {
+.home-release-title time {
   color: var(--dim);
   font-weight: 400;
   font-size: 13px;
@@ -119,21 +122,64 @@ footer a {
 .home-release-notes pre {
   white-space: pre-wrap;
 }
-.home-release-history {
-  margin-top: 24px;
+.home-release-scope {
+  margin: 0 0 24px;
+  color: #eee;
+  font-size: 15px;
+}
+.home-release-notes-title {
+  margin: 0 0 8px;
+  color: #eee;
+  font-size: 17px;
 }
 @media (max-width: 900px) {
   .home-release {
-    grid-template-areas: 'download' 'notes';
+    grid-template-areas: 'title' 'download' 'notes';
+    row-gap: 40px;
+  }
+  .home-release-title {
+    margin-bottom: -24px;
   }
   .home-reels,
   .home-release {
     grid-template-columns: minmax(0, 1fr);
-    gap: 40px;
     margin-bottom: 72px;
+  }
+  .home-reels {
+    gap: 40px;
   }
 }
 
 .home-release-notes .release-notes a:not(.manual-feature-link) {
   color: #64d2ff;
+}
+.emulator-heading {
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+}
+.camera-storage-status {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--dim);
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.camera-storage-status.error {
+  color: #ff453a;
+}
+.camera-exit {
+  margin-left: auto;
+  padding: 4px 0;
+  border: 0;
+  background: none;
+  color: #0a84ff;
+  font: inherit;
+  font-size: 15px;
+  cursor: pointer;
+}
+.camera-exit:disabled {
+  color: var(--dim);
+  cursor: default;
 }

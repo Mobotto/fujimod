@@ -6,15 +6,20 @@ pub mod boot_rom;
 pub mod capture;
 pub mod firmware_versions;
 pub mod first_start;
-pub mod ui_scene_names;
-pub mod ui_setting_names;
-pub mod ui_event_codes;
 pub mod generation;
+pub mod ip;
 pub mod nand_boot;
+pub mod nand_boot_rom;
+pub mod osd_items;
 pub mod progress;
 pub mod reference;
+pub mod rom_start;
 pub mod soc;
+pub mod ui_event_codes;
+pub mod ui_scene_names;
+pub mod ui_setting_names;
 
+pub use ip::Ip;
 pub use reference::{Body, Firmware, Part, ReferenceCatalog, ResolvedSelection, Soc};
 pub use soc::SocHardware;
 

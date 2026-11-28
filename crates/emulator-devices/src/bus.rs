@@ -5,7 +5,10 @@
 //! modeled refusals.
 
 use crate::record::Record;
-use std::sync::{Arc, atomic::{AtomicU16, AtomicU32}};
+use std::sync::{
+    Arc,
+    atomic::{AtomicU16, AtomicU32},
+};
 
 /// One device-owned register read. `offset` is
 /// relative to one declared device window. Clocked readers may decline a
@@ -63,10 +66,7 @@ impl FastReadWord {
         }
     }
 
-    pub fn clocked_u32(
-        offset: u64,
-        read: Arc<dyn Fn(u64) -> Option<u32> + Send + Sync>,
-    ) -> Self {
+    pub fn clocked_u32(offset: u64, read: Arc<dyn Fn(u64) -> Option<u32> + Send + Sync>) -> Self {
         Self {
             offset,
             value: FastReadValue::ClockedU32(read),
@@ -84,8 +84,7 @@ pub trait CoreInterrupts {
 }
 
 /// A physical level output connected by the checked board graph.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[derive(tsify::Tsify)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize, tsify::Tsify)]
 #[tsify(hashmap_as_object, missing_as_null)]
 pub enum InterruptLine {
     Shared(u32),
@@ -126,6 +125,12 @@ pub trait Host {
     fn schedule(&mut self, device: usize, at: u64, token: u64);
     /// Assert or release a level interrupt line (GIC-style boards).
     fn set_irq(&mut self, line: u32, level: bool);
+    /// Latch an edge on interrupt `line` (GIC-style boards): it stays
+    /// pending until acknowledged. Default: the line rises and falls.
+    fn pulse_irq(&mut self, line: u32) {
+        self.set_irq(line, true);
+        self.set_irq(line, false);
+    }
     /// Latch interrupt `line` for core `cpu` (per-core controllers, X70).
     fn raise_irq(&mut self, cpu: usize, line: u32) -> Result<(), String>;
     /// Drive a level input on a particular processor's interrupt controller.
@@ -172,6 +177,15 @@ pub struct Cx<'a> {
     refusal: Option<String>,
     unmodeled: bool,
     tick_override: Option<u64>,
+    posted_writes: Vec<PostedWrite>,
+}
+
+/// A register write that a bus-master device issues to another device's MMIO window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PostedWrite {
+    pub address: u64,
+    pub size: u8,
+    pub value: u64,
 }
 
 impl<'a> Cx<'a> {
@@ -184,6 +198,7 @@ impl<'a> Cx<'a> {
             refusal: None,
             unmodeled: false,
             tick_override: None,
+            posted_writes: Vec::new(),
         }
     }
     pub fn now(&self) -> u64 {
@@ -218,6 +233,9 @@ impl<'a> Cx<'a> {
     pub fn set_irq(&mut self, line: u32, level: bool) {
         self.host.set_irq(line, level);
     }
+    pub fn pulse_irq(&mut self, line: u32) {
+        self.host.pulse_irq(line);
+    }
     pub fn raise_irq(&mut self, cpu: usize, line: u32) -> Result<(), String> {
         self.host.raise_irq(cpu, line)
     }
@@ -241,6 +259,23 @@ impl<'a> Cx<'a> {
     }
     pub fn ram_write(&mut self, address: u64, bytes: &[u8]) -> Result<(), String> {
         self.host.ram_write(address, bytes)
+    }
+    /// Queue an MMIO write to another device, issued by this device as a bus master
+    /// (for example a register-list DMA). The runtime bus performs the queued writes in
+    /// order, after this device call returns and before the accessing instruction
+    /// continues. The board bus drains the queue after guest accesses and device
+    /// events and refuses it on other paths; standalone test hosts must drain it
+    /// themselves with [`Cx::take_posted_writes`].
+    pub fn post_mmio_write(&mut self, address: u64, size: u8, value: u64) {
+        self.posted_writes.push(PostedWrite {
+            address,
+            size,
+            value,
+        });
+    }
+    /// The MMIO writes this call queued, oldest first.
+    pub fn take_posted_writes(&mut self) -> Vec<PostedWrite> {
+        std::mem::take(&mut self.posted_writes)
     }
     pub fn scanout(&mut self, frame: crate::graphics::scanout::Frame) -> Result<(), String> {
         self.host.scanout(frame)
@@ -304,7 +339,9 @@ pub trait Device: Send + std::any::Any {
     fn analog_inputs(&self) -> Option<&(dyn crate::capability::AnalogInputs + 'static)> {
         None
     }
-    fn analog_inputs_mut(&mut self) -> Option<&mut (dyn crate::capability::AnalogInputs + 'static)> {
+    fn analog_inputs_mut(
+        &mut self,
+    ) -> Option<&mut (dyn crate::capability::AnalogInputs + 'static)> {
         None
     }
     fn gravity_input(&self) -> Option<&(dyn crate::capability::GravityInput + 'static)> {
@@ -315,10 +352,32 @@ pub trait Device: Send + std::any::Any {
     ) -> Option<&mut (dyn crate::capability::GravityInput + 'static)> {
         None
     }
+    fn proximity_input(&self) -> Option<&(dyn crate::capability::ProximityInput + 'static)> {
+        None
+    }
+    fn proximity_input_mut(
+        &mut self,
+    ) -> Option<&mut (dyn crate::capability::ProximityInput + 'static)> {
+        None
+    }
+    fn gpio_inputs(&self) -> Option<&(dyn crate::capability::GpioInputs + 'static)> {
+        None
+    }
+    fn gpio_inputs_mut(&mut self) -> Option<&mut (dyn crate::capability::GpioInputs + 'static)> {
+        None
+    }
+    fn rotary_input(&self) -> Option<&(dyn crate::capability::RotaryInput + 'static)> {
+        None
+    }
+    fn rotary_input_mut(&mut self) -> Option<&mut (dyn crate::capability::RotaryInput + 'static)> {
+        None
+    }
     fn serial_status(&self) -> Option<&(dyn crate::capability::SerialStatus + 'static)> {
         None
     }
-    fn serial_status_mut(&mut self) -> Option<&mut (dyn crate::capability::SerialStatus + 'static)> {
+    fn serial_status_mut(
+        &mut self,
+    ) -> Option<&mut (dyn crate::capability::SerialStatus + 'static)> {
         None
     }
     fn touch_panel(&self) -> Option<&(dyn crate::capability::TouchPanel + 'static)> {
@@ -351,10 +410,16 @@ pub trait Device: Send + std::any::Any {
     fn card_slot_mut(&mut self) -> Option<&mut (dyn crate::capability::CardSlot + 'static)> {
         None
     }
+    /// Instruction fetches this device's windows answer from a snapshot.
+    fn execute_in_place(&self) -> Option<&(dyn crate::capability::ExecuteInPlace + 'static)> {
+        None
+    }
     fn scanout_source(&self) -> Option<&(dyn crate::capability::ScanoutSource + 'static)> {
         None
     }
-    fn scanout_source_mut(&mut self) -> Option<&mut (dyn crate::capability::ScanoutSource + 'static)> {
+    fn scanout_source_mut(
+        &mut self,
+    ) -> Option<&mut (dyn crate::capability::ScanoutSource + 'static)> {
         None
     }
     fn frame_source(&self) -> Option<&(dyn crate::capability::FrameSource + 'static)> {
@@ -401,9 +466,23 @@ pub trait Device: Send + std::any::Any {
     fn fingerprint(&self) -> Result<serde_json::Value, String> {
         Err(format!("{} has no complete state fingerprint", self.name()))
     }
+    /// A read whose value at `now` is available without advancing the device.
+    /// Returning a value guarantees that advancing and reading would leave
+    /// device state, output signals, and its published deadlines unchanged.
+    fn read_without_advance(&self, _address: u64, _size: u8, _now: u64) -> Option<u64> {
+        None
+    }
     /// A read of `size` bytes at `address` (absolute, so one model can own
     /// several windows).
     fn read(&mut self, cx: &mut Cx<'_>, address: u64, size: u8) -> u64;
+    /// Whether a read of `size` bytes at `address` is a stable status read:
+    /// it changes nothing in the model, and every later read returns the same
+    /// value until the model's `next_deadline`, a write to it or an event it
+    /// is delivered. A board may then run a guest loop that only polls such
+    /// reads in one step up to the next deadline.
+    fn read_stable(&self, _address: u64, _size: u8) -> bool {
+        false
+    }
     fn write(&mut self, cx: &mut Cx<'_>, address: u64, size: u8, value: u64);
     /// Optional side-effect-free admission check used only by explicit
     /// discovery before choosing a transport continuation. Strict execution
@@ -426,6 +505,15 @@ pub trait Device: Send + std::any::Any {
     /// True only for side-effect-free reads. Used for host polling backoff;
     /// checking this predicate must itself be observational.
     fn pollable(&self, _address: u64, _size: u8) -> bool {
+        false
+    }
+    /// True only for a read that has no effect at all and whose value changes
+    /// only at this model's own accesses and at device events the timeline
+    /// delivers (deadlines of this or another model): never with guest time
+    /// alone. The execution core may then leave out reads of a poll loop that
+    /// repeats without change, up to the next event. Checking this predicate
+    /// must itself be observational.
+    fn poll_stable(&self, _address: u64, _size: u8) -> bool {
         false
     }
     /// Observational checkpoint state; restoring does not perform guest work.

@@ -13,12 +13,13 @@ pub mod state;
 #[cfg(test)]
 mod tests;
 pub mod usb;
+pub mod usb_host;
 
 use fujimod_emulator::board::Board;
+use fujimod_emulator_devices::capability::{HdmiOutput, SerialStatus};
 use fujimod_emulator_devices::parts::card_contacts::Contacts;
 use fujimod_emulator_exr2_resources::{Resources, SensorFrame};
 use std::collections::BTreeMap;
-use fujimod_emulator_devices::capability::{HdmiOutput, SerialStatus};
 
 pub use state::SessionState;
 
@@ -43,6 +44,7 @@ pub struct Session {
         BTreeMap<
             (String, usize, bool),
             fujimod_recording::cache::CaptureCache<
+                serde_json::Value,
                 Option<std::sync::Arc<fujimod_framebuffer::frame::Frame>>,
             >,
         >,
@@ -78,13 +80,10 @@ impl Session {
                 },
             )?;
         self.board
-            .capability_input::<dyn HdmiOutput, _>(
-                transmitter_id,
-                |device, cx| {
-                    device.set_connected(cx, connected);
-                    Ok(())
-                },
-            )
+            .capability_input::<dyn HdmiOutput, _>(transmitter_id, |device, cx| {
+                device.set_connected(cx, connected);
+                Ok(())
+            })
     }
     pub fn configure_frames(
         &mut self,
@@ -108,9 +107,11 @@ impl Session {
     }
     /// Observe the latched sensor exposure and its live frame index.
     pub fn frame_exposure(&self, name: &str) -> Result<Option<(u64, f64, f64)>, String> {
-        self.board.inspect_capability::<dyn fujimod_emulator_devices::capability::FrameSource, _>(
-            self.node(name)?, |frames| frames.frame_exposure(),
-        )
+        self.board
+            .inspect_capability::<dyn fujimod_emulator_devices::capability::FrameSource, _>(
+                self.node(name)?,
+                |frames| frames.frame_exposure(),
+            )
     }
     /// Pure diagnostic sampling of the immutable physical frame before ISP
     /// digital gain, color processing or display encoding. `name` is a frame source.
@@ -134,13 +135,12 @@ impl Session {
         name: &str,
         route: usize,
         register: u8,
-        value: u8,
+        value: u16,
     ) -> Result<(), String> {
         self.board
-            .edit_capability::<dyn SerialStatus, _>(
-                self.node(name)?,
-                |serial| serial.status_input(route, register, value),
-            )
+            .edit_capability::<dyn SerialStatus, _>(self.node(name)?, |serial| {
+                serial.status_input(route, register, value)
+            })
     }
     pub fn node(&self, name: &str) -> Result<usize, String> {
         self.nodes
@@ -173,17 +173,20 @@ impl Session {
             .pads(name)?
             .pad_state(fujimod_emulator_devices::parts::pins::Pin { port, pin })
     }
+    /// Turn a dial by whole Gray-code cycles of four edges.
     pub fn rotate(&mut self, name: &str, cycles: i32) -> Result<(), String> {
-        self.resources
-            .encoder(name)?
-            .queue_cycles(self.board.now(), cycles)?;
-        self.board.inputs_changed(self.node(name)?)
+        let edges = cycles
+            .checked_mul(4)
+            .ok_or("encoder cycle request exceeds the signal queue bound")?;
+        self.rotate_edges(name, edges)
     }
     pub fn rotate_edges(&mut self, name: &str, edges: i32) -> Result<(), String> {
-        self.resources
-            .encoder(name)?
-            .queue_edges(self.board.now(), edges)?;
-        self.board.inputs_changed(self.node(name)?)
+        let now = self.board.now();
+        self.board
+            .edit_capability::<dyn fujimod_emulator_devices::capability::RotaryInput, _>(
+                self.node(name)?,
+                |dial| dial.queue_edges(now, edges),
+            )
     }
     fn image_inputs_changed(&mut self, name: &str) -> Result<(), String> {
         for user in self.resources.image_users(name)? {

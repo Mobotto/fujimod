@@ -348,6 +348,50 @@ pub struct Xt20TouchPanelInput {
     pub input_ready_irq: u64,
 }
 
+/// A byte I2C controller present on the body, with an empty bus.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "schema", schemars(rename = "ResetByteI2cInput"))]
+pub struct ByteI2cInput {
+    /// Declared basis.
+    pub basis: String,
+    /// Touch chip answering on this bus; the bus has no peer when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub touch_chip: Option<TouchChipInput>,
+}
+
+/// A touch chip with 16-bit register addresses and an input-ready interrupt.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "schema", schemars(rename = "ResetTouchChipInput"))]
+pub struct TouchChipInput {
+    /// Seven-bit bus address.
+    pub address: u8,
+    /// First register of the eleven-byte report.
+    pub report_register: u16,
+    /// Register that returns a counter changing on each read.
+    pub heartbeat_register: u16,
+    /// Register that gates reporting: nonzero enables, zero disables.
+    pub mode_register: u16,
+    /// Register that restarts the chip when it is written with `restart_value`; the chip answers
+    /// with a new input-ready edge.
+    pub restart_register: u16,
+    /// Value that restarts the chip when written to the restart register.
+    pub restart_value: u8,
+    /// Registers that accept writes, including the mode and restart registers.
+    pub writable_registers: Vec<u16>,
+    /// Slot IDs reported for contacts 0 and 1.
+    pub contact_ids: [u8; 2],
+    /// Interrupt line raised for each input-ready edge.
+    pub input_ready_irq: u32,
+    /// Host virtual ticks per second; a positive multiple of 100.
+    pub ticks_per_second: u64,
+    /// Declared basis.
+    pub basis: String,
+}
+
 /// An X-mount lens attached at power-on, answering on its serial link.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -565,6 +609,9 @@ pub struct InputsGpio {
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "schema", schemars(rename = "ResetPower"))]
 pub struct Power {
+    /// Further display panels on the serial bus, after `panel_contract`'s.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub additional_panels: Option<Vec<PanelRoute>>,
     /// Declared adc samples.
     pub adc_samples: Vec<u64>,
     /// Declared boot reply.
@@ -586,6 +633,20 @@ pub struct Power {
     /// Declared spi status registers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spi_status_registers: Option<Vec<Vec<u64>>>,
+}
+
+/// One further write-only display panel on the serial bus.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "schema", schemars(rename = "ResetPanelRoute"))]
+pub struct PanelRoute {
+    /// Why this panel and its route are believed.
+    pub basis: String,
+    /// GPIO levels that select the panel, each `[port, pin, level]`.
+    pub selection: Vec<Vec<u64>>,
+    /// Serial control and configuration words, without the busy bit.
+    pub transport: Vec<u64>,
 }
 
 /// Declared hardwarereset inputs facts.
@@ -637,6 +698,14 @@ pub struct LoaderHandoff {
     pub size: u64,
     /// Declared words.
     pub words: Vec<Words>,
+    /// Whether RAM also holds the stock loader's copy of the update's section table at its
+    /// located address, as the loader leaves it before entering the kernel.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub section_table: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// Declared processed frame input facts.
@@ -891,6 +960,47 @@ pub struct SpiInputs {
     /// Declared power registers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub power_registers: Option<PowerRegisters>,
+    /// Declared in-body stabilizer controller on this port.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stabilizer_link: Option<StabilizerLink>,
+}
+
+/// One GPIO pad.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "schema", schemars(rename = "ResetGpioPad"))]
+pub struct GpioPad {
+    /// Pin within the bank.
+    pub pin: u64,
+    /// GPIO bank.
+    pub port: u64,
+}
+
+/// Declared in-body stabilizer controller behind one SPI port: its GPIO
+/// wiring, its boot delay and its command replies. The link protocol is
+/// observed behavior; the boot delay and reply data are declared.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "schema", schemars(rename = "ResetStabilizerLink"))]
+pub struct StabilizerLink {
+    /// Declared basis.
+    pub basis: String,
+    /// Virtual ticks from the reset release to the ready pad going low.
+    pub boot_ticks: u64,
+    /// Outputs that power the controller while all are high.
+    pub power: Vec<GpioPad>,
+    /// Input pad the controller reports on; its declared GPIO input level is
+    /// its idle level.
+    pub ready: GpioPad,
+    /// Reply data by decimal command id; an id not listed replies 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replies: Option<BTreeMap<String, u64>>,
+    /// Output that holds the controller in reset while high.
+    pub reset: GpioPad,
+    /// Chip-select output and its active level.
+    pub select: Select,
 }
 
 /// Declared temperature input facts.
@@ -1357,6 +1467,9 @@ pub struct HardwareReset {
     /// Declared frame period of the imaging pipeline.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub imaging_frames: Option<ImagingFramesInput>,
+    /// Byte I2C controllers wired on this body, by bus index.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub byte_i2c_inputs: Option<BTreeMap<String, ByteI2cInput>>,
     /// Declared spi inputs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spi_inputs: Option<BTreeMap<String, SpiInputs>>,

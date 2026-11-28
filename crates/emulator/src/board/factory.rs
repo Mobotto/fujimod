@@ -1,6 +1,6 @@
 //! Checked construction and memory ownership for every execution backend.
-use fujimod_catalog_configuration::RunEngine;
 use super::{Board, InterruptMap, bus::Bus, set};
+use fujimod_catalog_configuration::RunEngine;
 use fujimod_emulator_cpu::{Cpu, Model, Register, memory::Backing, timeline::Ratio};
 use fujimod_emulator_cpu_unicorn::Library;
 use std::ptr::NonNull;
@@ -11,6 +11,8 @@ pub struct Processor {
     pub model: Model,
     pub registers: Vec<(Register, u64)>,
     pub released: bool,
+    #[serde(default)]
+    pub parked_until_sgi: bool,
     pub mprofile: Option<super::mprofile::Config>,
     pub rprofile: Option<fujimod_emulator_cpu_unicorn::rprofile::core::Options>,
 }
@@ -148,9 +150,18 @@ pub fn translation_cache_size_bytes(processors: usize) -> Result<u32, String> {
     }
 }
 /// Reject configurations whose selected engine cannot run the requested processors.
-pub fn validate_engine(engine: RunEngine, models: impl IntoIterator<Item = Model>) -> Result<(), String> {
-    if engine == RunEngine::Hypervisor && models.into_iter().any(|model| !matches!(model, Model::ArmV8A | Model::CortexM4)) {
-        return Err("Hypervisor boards support AArch64 cores and Unicorn M-profile companions".into());
+pub fn validate_engine(
+    engine: RunEngine,
+    models: impl IntoIterator<Item = Model>,
+) -> Result<(), String> {
+    if engine == RunEngine::Hypervisor
+        && models
+            .into_iter()
+            .any(|model| !matches!(model, Model::ArmV8A | Model::CortexM4))
+    {
+        return Err(
+            "Hypervisor boards support AArch64 cores and Unicorn M-profile companions".into(),
+        );
     }
     Ok(())
 }
@@ -162,7 +173,10 @@ pub(super) struct Engines {
 }
 impl Engines {
     fn new(graph: &Graph, options: &Options) -> Result<Self, String> {
-        validate_engine(options.engine, graph.processors.iter().map(|processor| processor.model))?;
+        validate_engine(
+            options.engine,
+            graph.processors.iter().map(|processor| processor.model),
+        )?;
         let need_uc = graph
             .processors
             .iter()
@@ -332,7 +346,10 @@ impl Graph {
                 .filter(|m| m.core == p.core)
                 .any(|m| p.address < m.address + m.size as u64 && end > m.address)
             {
-                return Err("peripheral mapping overlaps RAM".into());
+                return Err(format!(
+                    "peripheral mapping overlaps RAM: core {} address {:#x} size {:#x} (physical {:#x})",
+                    p.core, p.address, p.size, p.physical
+                ));
             }
             if self.peripherals[..i].iter().any(|q| {
                 q.core == p.core && q.address < end && p.address < q.address + q.size as u64
@@ -495,6 +512,15 @@ impl Graph {
             start_tick,
             previous_instructions,
         )?;
+        {
+            let mut state = board.state.borrow_mut();
+            for (core, processor) in self.processors.iter().enumerate() {
+                if processor.released && processor.parked_until_sgi {
+                    state.parked_until_sgi[core] = true;
+                    state.waiting[core] = true;
+                }
+            }
+        }
         board.translation_cache_size_bytes = translation_cache_size_bytes;
         board.state.borrow_mut().decoders = super::decoder::Decoders::new(self.decoders);
         board.mappings = self.mappings.clone();
@@ -520,7 +546,13 @@ impl Graph {
                     format!("CPU{} MMIO {:#x}+{:#x}: {error}", p.core, p.address, p.size)
                 })?;
         }
+        board.map_interrupts()?;
         board.retained_engines = Some(engines);
+        board
+            .state
+            .borrow()
+            .memory
+            .track_from_fill(&board.cpus, options.ram_fill.unwrap_or(0));
         Ok(board)
     }
 }
@@ -558,6 +590,7 @@ mod peripheral_page_tests {
                 model: Model::ArmV8A,
                 registers: vec![],
                 released: true,
+                parked_until_sgi: false,
                 mprofile: None,
                 rprofile: None,
             }],

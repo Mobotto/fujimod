@@ -31,10 +31,12 @@ use camera::{Camera, OpenRequest};
 use profile::Profile;
 
 const INSTRUCTIONS: &str = "Emulated cameras that stay running between calls. Open one with \
-camera_open (it boots to REC, or restores a checkpoint file), list its controls with \
-camera_controls, then operate them with camera_press or camera_turn and read the reply's screen \
-and state. Save named checkpoints with camera_checkpoint and return to them with camera_restore \
-instead of booting again. To find what code runs, call camera_profile_start, act, then \
+camera_open (it boots to REC from the library's boot cache when one matches, or restores a \
+checkpoint file), list its controls with camera_controls, then operate them with camera_press, \
+camera_turn or camera_set and read the reply's screen and state. Save named checkpoints with \
+camera_checkpoint and return to them with camera_restore \
+instead of booting again. camera_show opens a camera in the desktop emulator window, where it \
+runs live. To find what code runs, call camera_profile_start, act, then \
 camera_profile_collect; compare two collections with camera_profile_diff.";
 
 type Job = Box<dyn FnOnce(&mut Camera) + Send>;
@@ -132,44 +134,46 @@ impl Cameras {
     }
 }
 
+/// How `camera_open` starts the firmware.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum OpenBoot {
+    /// The firmware installed in internal flash.
+    Stock,
+    /// FujiMod loaded from the SD card by the boot ROM.
+    SdCard,
+    /// FujiMod started from the SD card's autostart installer in internal
+    /// flash. The first open installs it and keeps the flash in the state
+    /// directory.
+    Autostart,
+}
+
 #[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct OpenParams {
     /// Name to address this camera by in later calls. Defaults to camera-N.
     pub name: Option<String>,
-    /// Run configuration id, for example `x70-110-rec`.
-    pub configuration: String,
-    /// Run configuration overlays applied in order, for example
-    /// `x70-110-browser-camera` to add the SD card slot.
-    #[serde(default)]
-    pub overlays: Vec<String>,
-    /// Path of the firmware update file (FPUPDATE.DAT) the configuration names.
-    pub update: String,
-    /// Path of the 16 KiB boot ROM dump.
-    pub boot_rom: String,
-    /// Directory of the camera's `nand-<section>.bin.zst` files, when the
-    /// configuration's settings name a camera.
-    pub camera_sections: Option<String>,
-    /// Committed NAND image or main-area image.
-    pub nand: Option<String>,
-    /// Sixteen-byte MCU persistent settings packet.
-    pub settings: Option<String>,
-    /// Directory whose files are placed on the virtual SD card. Needs an
-    /// overlay that declares an SD card slot.
+    /// Catalog firmware identity, for example `x70-110`. Its update, boot ROM
+    /// and reference camera are found in `FUJIMOD_FIRMWARE_LIBRARY`, or the
+    /// current directory when it is unset.
+    pub firmware: String,
+    /// `stock` boots the installed firmware; `sd-card` boots FujiMod from
+    /// `sd_card`, or from the current release card when it is omitted;
+    /// `autostart` starts the release card's installer from internal flash.
+    pub boot: OpenBoot,
+    /// Directory for the virtual SD card. An `sd-card` boot without it fetches
+    /// the release SD card for the firmware, as does an `autostart`; for a
+    /// `stock` boot its files are added to the otherwise empty card.
     pub sd_card: Option<String>,
-    /// GPIO levels set at power-on, `PORT:PIN=0|1[,PORT:PIN=0|1...]`.
-    pub gpio: Option<String>,
-    /// Key edges during boot, `t=SECONDS:KEY` to press and `t=SECONDS:-KEY` to
-    /// release, separated by `;`. To SD boot an X70, hold its two SD boot
-    /// buttons with `gpio` `0:10=0,0:11=0` and release them with
-    /// `t=0.3:-controls-gpio-0-10;t=0.3:-controls-gpio-0-11`.
-    pub keys: Option<String>,
-    /// Checkpoint file to restore instead of booting. Give the same
-    /// configuration, overlays, files and SD card as the camera that saved it.
+    /// Checkpoint file to restore instead of booting. Give the same firmware,
+    /// boot, SD card and execution policy as the camera that saved it.
     pub snapshot: Option<String>,
     /// `exact` (deterministic; use when runs will be compared) or `interactive`.
+    /// Defaults to `exact`.
     pub execution_policy: Option<String>,
-    /// Guest instruction budget for the boot. Defaults to two billion.
-    pub instruction_limit: Option<u64>,
+    /// Restore a saved boot with the same inputs instead of booting, and save
+    /// this boot for later opens. Defaults to true; false boots from scratch.
+    pub boot_cache: Option<bool>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -235,7 +239,23 @@ pub struct TurnParams {
     pub control: String,
     /// Detents to turn; negative turns the other way.
     pub steps: i32,
-    /// Guest milliseconds to keep running afterwards. Defaults to 500.
+    /// Guest milliseconds to keep running after the firmware registers the
+    /// steps. Defaults to 500.
+    pub settle_ms: Option<u64>,
+    /// Return the screen afterwards. Defaults to true.
+    pub screen: Option<bool>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct SetParams {
+    /// Camera name.
+    pub camera: String,
+    /// Dial, switch, ring or lever id from camera_controls.
+    pub control: String,
+    /// Position id from camera_controls, such as A or 1/500.
+    pub position: String,
+    /// Guest milliseconds to keep running after the firmware registers the
+    /// position. Defaults to 500.
     pub settle_ms: Option<u64>,
     /// Return the screen afterwards. Defaults to true.
     pub screen: Option<bool>,
@@ -275,9 +295,11 @@ pub struct DiffParams {
 #[tool_router]
 impl Cameras {
     #[tool(
-        description = "Open an emulated camera from a run configuration and its firmware files. \
-It boots to REC (or restores `snapshot`) and stays running for later calls. Returns its name, \
-state and screen."
+        description = "Open an emulated camera from a catalog firmware and boot. `boot` is \
+`stock`, `sd-card` or `autostart`; `sd_card` names an SD card directory, or the release \
+card is fetched for the firmware when it is omitted. `autostart` installs the card's \
+loader into internal flash once and starts from it without holding a button. It boots to REC \
+(or restores `snapshot`) and stays running for later calls. Returns its name, state and screen."
     )]
     async fn camera_open(
         &self,
@@ -324,7 +346,23 @@ state and screen."
                         return;
                     }
                 };
-                while let Ok(job) = receive.recv() {
+                loop {
+                    // A shown camera runs live between jobs; otherwise it waits.
+                    let job = if camera.shown() {
+                        match receive.try_recv() {
+                            Ok(job) => job,
+                            Err(mpsc::TryRecvError::Empty) => {
+                                camera.serve_window();
+                                continue;
+                            }
+                            Err(mpsc::TryRecvError::Disconnected) => break,
+                        }
+                    } else {
+                        match receive.recv() {
+                            Ok(job) => job,
+                            Err(_) => break,
+                        }
+                    };
                     job(&mut camera);
                 }
             });
@@ -499,6 +537,39 @@ and confirms its key scanner registered the press and the release, keeps running
     }
 
     #[tool(
+        description = "Move a dial, switch, ring or lever to a named position through the \
+contact driver. Waits until the firmware's own observation of the control shows the new pose, \
+keeps running for `settle_ms`, and returns the new state and screen. Buttons press with \
+camera_press; rotary detents turn with camera_turn."
+    )]
+    async fn camera_set(
+        &self,
+        Parameters(params): Parameters<SetParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let SetParams {
+            camera,
+            control,
+            position,
+            settle_ms,
+            screen,
+        } = params;
+        let result = self
+            .on(&camera, move |camera| {
+                let set = camera.set(&control, &position, settle_ms.unwrap_or(500))?;
+                let (mut summary, png) = camera.observe(screen.unwrap_or(true))?;
+                if let Some(object) = summary.as_object_mut() {
+                    object.insert("set".into(), set);
+                }
+                Ok::<(Value, Option<Vec<u8>>), String>((summary, png))
+            })
+            .await;
+        match result {
+            Ok((summary, png)) => reply(summary, png),
+            Err(error) => failed(error),
+        }
+    }
+
+    #[tool(
         description = "Turn a rotary control by detents, keep running for `settle_ms`, and \
 return the new state and screen."
     )]
@@ -521,6 +592,20 @@ return the new state and screen."
             .await;
         match result {
             Ok((summary, png)) => reply(summary, png),
+            Err(error) => failed(error),
+        }
+    }
+
+    #[tool(
+        description = "Show the camera in the desktop emulator window. While the window is open the \
+camera runs live between tool calls and the window's controls operate it."
+    )]
+    async fn camera_show(
+        &self,
+        Parameters(params): Parameters<CameraParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        match self.on(&params.camera, |camera| camera.show()).await {
+            Ok(summary) => reply(summary, None),
             Err(error) => failed(error),
         }
     }
@@ -686,5 +771,88 @@ press, or stock firmware against a mod. Lists the blocks whose executed instruct
             }
         };
         reply(profile::diff(&before, &after, limit.unwrap_or(30)), None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn camera_set_takes_a_control_and_a_position() {
+        let tools = module(std::env::temp_dir()).tools();
+        let tool = tools
+            .iter()
+            .find(|tool| tool.name == "camera_set")
+            .expect("camera_set is declared");
+        let schema = serde_json::to_value(&tool.input_schema).unwrap();
+        let mut required: Vec<&str> = schema["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|name| name.as_str().unwrap())
+            .collect();
+        required.sort_unstable();
+        assert_eq!(required, ["camera", "control", "position"]);
+    }
+
+    #[test]
+    fn camera_open_exposes_only_the_builder_parameters() {
+        let tools = module(std::env::temp_dir()).tools();
+        let tool = tools
+            .iter()
+            .find(|tool| tool.name == "camera_open")
+            .expect("camera_open is declared");
+        let schema = serde_json::to_value(&tool.input_schema).unwrap();
+        let properties = schema["properties"].as_object().unwrap();
+        let mut names: Vec<_> = properties.keys().map(String::as_str).collect();
+        names.sort_unstable();
+        assert_eq!(
+            names,
+            [
+                "boot",
+                "boot_cache",
+                "execution_policy",
+                "firmware",
+                "name",
+                "sd_card",
+                "snapshot",
+            ]
+        );
+        for removed in [
+            "configuration",
+            "overlays",
+            "update",
+            "boot_rom",
+            "application_plan",
+            "camera_sections",
+            "nand",
+            "settings",
+            "gpio",
+            "keys",
+            "instruction_limit",
+        ] {
+            assert!(
+                !properties.contains_key(removed),
+                "{removed} is still exposed"
+            );
+        }
+        let required: Vec<_> = schema["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|value| value.as_str().unwrap())
+            .collect();
+        assert!(required.contains(&"firmware"));
+        assert!(required.contains(&"boot"));
+        assert!(!required.contains(&"name"));
+        assert_eq!(schema["additionalProperties"], json!(false));
+        let boot: Vec<_> = schema["$defs"]["OpenBoot"]["oneOf"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|value| value["const"].as_str().unwrap())
+            .collect();
+        assert_eq!(boot, ["stock", "sd-card", "autostart"]);
     }
 }

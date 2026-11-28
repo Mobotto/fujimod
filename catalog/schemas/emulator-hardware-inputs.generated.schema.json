@@ -37,6 +37,16 @@
           ],
           "description": "Declared battery gauge."
         },
+        "byte_i2c_inputs": {
+          "additionalProperties": {
+            "$ref": "#/$defs/ResetByteI2cInput"
+          },
+          "description": "Byte I2C controllers wired on this body, by bus index.",
+          "type": [
+            "object",
+            "null"
+          ]
+        },
         "countdown_dials": {
           "anyOf": [
             {
@@ -642,6 +652,31 @@
       ],
       "type": "object"
     },
+    "ResetByteI2cInput": {
+      "additionalProperties": false,
+      "description": "A byte I2C controller present on the body, with an empty bus.",
+      "properties": {
+        "basis": {
+          "description": "Declared basis.",
+          "type": "string"
+        },
+        "touch_chip": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ResetTouchChipInput"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Touch chip answering on this bus; the bus has no peer when absent."
+        }
+      },
+      "required": [
+        "basis"
+      ],
+      "type": "object"
+    },
     "ResetCameraRawRadiance": {
       "additionalProperties": false,
       "description": "Declared per-site light of the film scene's wall in camera space.",
@@ -1172,6 +1207,29 @@
       "required": [
         "basis",
         "routes"
+      ],
+      "type": "object"
+    },
+    "ResetGpioPad": {
+      "additionalProperties": false,
+      "description": "One GPIO pad.",
+      "properties": {
+        "pin": {
+          "description": "Pin within the bank.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "port": {
+          "description": "GPIO bank.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "pin",
+        "port"
       ],
       "type": "object"
     },
@@ -1854,6 +1912,10 @@
           "minimum": 0,
           "type": "integer"
         },
+        "section_table": {
+          "description": "Whether RAM also holds the stock loader's copy of the update's section table at its\nlocated address, as the loader leaves it before entering the kernel.",
+          "type": "boolean"
+        },
         "size": {
           "description": "Declared size.",
           "format": "uint64",
@@ -1907,6 +1969,43 @@
       ],
       "type": "object"
     },
+    "ResetPanelRoute": {
+      "additionalProperties": false,
+      "description": "One further write-only display panel on the serial bus.",
+      "properties": {
+        "basis": {
+          "description": "Why this panel and its route are believed.",
+          "type": "string"
+        },
+        "selection": {
+          "description": "GPIO levels that select the panel, each `[port, pin, level]`.",
+          "items": {
+            "items": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "type": "array"
+        },
+        "transport": {
+          "description": "Serial control and configuration words, without the busy bit.",
+          "items": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "basis",
+        "selection",
+        "transport"
+      ],
+      "type": "object"
+    },
     "ResetPllInput": {
       "additionalProperties": false,
       "description": "PLLs running at kernel entry.",
@@ -1943,6 +2042,16 @@
             "type": "integer"
           },
           "type": "array"
+        },
+        "additional_panels": {
+          "description": "Further display panels on the serial bus, after `panel_contract`'s.",
+          "items": {
+            "$ref": "#/$defs/ResetPanelRoute"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
         },
         "boot_reply": {
           "description": "Declared boot reply.",
@@ -2789,11 +2898,78 @@
             }
           ],
           "description": "Declared power registers."
+        },
+        "stabilizer_link": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ResetStabilizerLink"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Declared in-body stabilizer controller on this port."
         }
       },
       "required": [
         "basis",
         "level"
+      ],
+      "type": "object"
+    },
+    "ResetStabilizerLink": {
+      "additionalProperties": false,
+      "description": "Declared in-body stabilizer controller behind one SPI port: its GPIO\nwiring, its boot delay and its command replies. The link protocol is\nobserved behavior; the boot delay and reply data are declared.",
+      "properties": {
+        "basis": {
+          "description": "Declared basis.",
+          "type": "string"
+        },
+        "boot_ticks": {
+          "description": "Virtual ticks from the reset release to the ready pad going low.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "power": {
+          "description": "Outputs that power the controller while all are high.",
+          "items": {
+            "$ref": "#/$defs/ResetGpioPad"
+          },
+          "type": "array"
+        },
+        "ready": {
+          "$ref": "#/$defs/ResetGpioPad",
+          "description": "Input pad the controller reports on; its declared GPIO input level is\nits idle level."
+        },
+        "replies": {
+          "additionalProperties": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "description": "Reply data by decimal command id; an id not listed replies 0.",
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "reset": {
+          "$ref": "#/$defs/ResetGpioPad",
+          "description": "Output that holds the controller in reset while high."
+        },
+        "select": {
+          "$ref": "#/$defs/ResetSelect",
+          "description": "Chip-select output and its active level."
+        }
+      },
+      "required": [
+        "basis",
+        "boot_ticks",
+        "power",
+        "ready",
+        "reset",
+        "select"
       ],
       "type": "object"
     },
@@ -3150,6 +3326,106 @@
       "required": [
         "basis",
         "millicelsius"
+      ],
+      "type": "object"
+    },
+    "ResetTouchChipInput": {
+      "additionalProperties": false,
+      "description": "A touch chip with 16-bit register addresses and an input-ready interrupt.",
+      "properties": {
+        "address": {
+          "description": "Seven-bit bus address.",
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "basis": {
+          "description": "Declared basis.",
+          "type": "string"
+        },
+        "contact_ids": {
+          "description": "Slot IDs reported for contacts 0 and 1.",
+          "items": {
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "maxItems": 2,
+          "minItems": 2,
+          "type": "array"
+        },
+        "heartbeat_register": {
+          "description": "Register that returns a counter changing on each read.",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "input_ready_irq": {
+          "description": "Interrupt line raised for each input-ready edge.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "mode_register": {
+          "description": "Register that gates reporting: nonzero enables, zero disables.",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "report_register": {
+          "description": "First register of the eleven-byte report.",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "restart_register": {
+          "description": "Register that restarts the chip when it is written with `restart_value`; the chip answers\nwith a new input-ready edge.",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "restart_value": {
+          "description": "Value that restarts the chip when written to the restart register.",
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "ticks_per_second": {
+          "description": "Host virtual ticks per second; a positive multiple of 100.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "writable_registers": {
+          "description": "Registers that accept writes, including the mode and restart registers.",
+          "items": {
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "address",
+        "report_register",
+        "heartbeat_register",
+        "mode_register",
+        "restart_register",
+        "restart_value",
+        "writable_registers",
+        "contact_ids",
+        "input_ready_irq",
+        "ticks_per_second",
+        "basis"
       ],
       "type": "object"
     },

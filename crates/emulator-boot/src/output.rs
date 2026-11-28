@@ -1,8 +1,12 @@
 //! Shared native frame publication, status and screenshots.
-use super::{frame_viewer::Viewer, png_writer};
+use super::png_writer;
 use fujimod_emulator_devices::graphics::scanout::Frame;
 use serde_json::Value;
-use std::{collections::BTreeMap, path::{Path, PathBuf}, sync::{Arc, Mutex}};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+};
 
 #[derive(Clone, Default)]
 pub struct Outputs(Arc<Mutex<BTreeMap<usize, Output>>>);
@@ -11,10 +15,10 @@ struct Output {
     writer: png_writer::Writer,
     next_archive: u64,
     status: String,
-    _viewer: Option<Viewer>,
 }
 impl Outputs {
-    pub(crate) fn add(&self, bank: usize, directory: PathBuf, viewer: Option<Viewer>) -> Result<(), String> {
+    /// Publish display bank `bank` into `directory`.
+    pub fn add(&self, bank: usize, directory: PathBuf) -> Result<(), String> {
         let mut outputs = self.0.lock().unwrap();
         if outputs.contains_key(&bank) {
             return Err(format!("display output {bank} is already configured"));
@@ -26,7 +30,6 @@ impl Outputs {
                 directory,
                 next_archive: 0,
                 status: String::new(),
-                _viewer: viewer,
             },
         );
         drop(outputs);
@@ -36,16 +39,6 @@ impl Outputs {
         )?;
         Ok(())
     }
-    /// Register a host output whose model has no device-side output settings.
-    pub fn attach(&self, bank: usize, directory: PathBuf, viewer_port: Option<u16>) -> Result<(), String> {
-        let viewer = viewer_port.map(|port| {
-            Viewer::with_bind(directory.clone(), std::net::Ipv4Addr::LOCALHOST.into(), port, None, None)
-        }).transpose()?;
-        if let Some(viewer) = &viewer {
-            eprintln!("display viewer: {}", viewer.url());
-        }
-        self.add(bank, directory, viewer)
-    }
 
     /// Flush all frames and copy the latest capture of the first active output.
     pub fn screenshot(&self, path: &Path) -> Result<(), String> {
@@ -53,7 +46,8 @@ impl Outputs {
         for (&bank, output) in self.0.lock().unwrap().iter() {
             let frame = output.directory.join(format!("latest-bank{bank}.png"));
             if output.next_archive > 0 && frame.is_file() {
-                std::fs::copy(&frame, path).map_err(|error| format!("{}: {error}", path.display()))?;
+                std::fs::copy(&frame, path)
+                    .map_err(|error| format!("{}: {error}", path.display()))?;
                 return Ok(());
             }
         }
@@ -70,20 +64,32 @@ impl Outputs {
         let Some(frame) = session.scanout("scanout", instance, true, false)? else {
             return Ok(());
         };
-        let Some(rgb) = frame.rgb else { return Ok(()); };
+        let Some(rgb) = frame.rgb else {
+            return Ok(());
+        };
         self.frame(Frame {
             output: 0,
             sequence,
             width: u32::try_from(frame.width).map_err(|_| "frame width exceeds u32")?,
             height: u32::try_from(frame.height).map_err(|_| "frame height exceeds u32")?,
-            rgba: rgb.chunks_exact(3).flat_map(|rgb| [rgb[0], rgb[1], rgb[2], 255]).collect(),
+            rgba: rgb
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .flat_map(|rgb| [rgb[0], rgb[1], rgb[2], 255])
+                .collect(),
         })?;
-        self.status(0, serde_json::json!({"bank":0,"enabled":true,"sequence":sequence}))
+        self.status(
+            0,
+            serde_json::json!({"bank":0,"enabled":true,"sequence":sequence}),
+        )
     }
 
     /// Publish each newly observed output sequence through the shared frame writer.
     pub fn capture(
-        &self, directory: &Path, frames: impl IntoIterator<Item = Frame>,
+        &self,
+        directory: &Path,
+        frames: impl IntoIterator<Item = Frame>,
         sequences: &mut BTreeMap<usize, u64>,
     ) -> Result<(), String> {
         for frame in frames {
@@ -92,21 +98,24 @@ impl Outputs {
                 continue;
             }
             if !self.0.lock().unwrap().contains_key(&bank) {
-                self.attach(bank, directory.to_owned(), None)?;
+                self.add(bank, directory.to_owned())?;
             }
             self.frame(frame)?;
-            self.status(bank, serde_json::json!({"bank":bank,"enabled":true,"sequence":sequence}))?;
+            self.status(
+                bank,
+                serde_json::json!({"bank":bank,"enabled":true,"sequence":sequence}),
+            )?;
             sequences.insert(bank, sequence);
         }
         Ok(())
     }
 
     pub fn write_screenshot(path: &Path, frame: &Frame) -> Result<(), String> {
-        let bytes = crate::frame_viewer::rgba_png(frame.width, frame.height, &frame.rgba)?;
+        let bytes = png_writer::rgba_png(frame.width, frame.height, &frame.rgba)?;
         std::fs::write(path, bytes).map_err(|error| format!("{}: {error}", path.display()))
     }
 
-    pub fn frame(&self, frame: Frame) -> Result<(), String> {
+    pub fn frame(&self, frame: Frame) -> Result<u64, String> {
         let mut outputs = self.0.lock().unwrap();
         let output = outputs
             .get_mut(&frame.output)
@@ -135,7 +144,8 @@ impl Outputs {
             width: frame.width,
             height: frame.height,
             rgba: frame.rgba,
-        })
+        })?;
+        Ok(output.next_archive)
     }
     pub fn status(&self, bank: usize, value: Value) -> Result<(), String> {
         let mut outputs = self.0.lock().unwrap();
@@ -175,25 +185,28 @@ mod tests {
         std::fs::create_dir_all(&directory).unwrap();
         std::fs::write(directory.join("bank0-000001.png"), b"preserved").unwrap();
         let outputs = Outputs::default();
-        outputs.add(0, directory.clone(), None).unwrap();
+        outputs.add(0, directory.clone()).unwrap();
         let rgba = vec![127; 130 * 130 * 4];
-        for _ in 0..2 {
-            outputs
-                .frame(Frame {
-                    output: 0,
-                    sequence: 1,
-                    width: 130,
-                    height: 130,
-                    rgba: rgba.clone(),
-                })
-                .unwrap();
-        }
+        let archive_sequences = (0..2)
+            .map(|_| {
+                outputs
+                    .frame(Frame {
+                        output: 0,
+                        sequence: 1,
+                        width: 130,
+                        height: 130,
+                        rgba: rgba.clone(),
+                    })
+                    .unwrap()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(archive_sequences, [2, 3]);
         outputs.finish().unwrap();
         assert_eq!(
             std::fs::read(directory.join("bank0-000001.png")).unwrap(),
             b"preserved"
         );
-        let expected = crate::frame_viewer::rgba_png(130, 130, &rgba).unwrap();
+        let expected = png_writer::rgba_png(130, 130, &rgba).unwrap();
         let publication: Value = serde_json::from_slice(
             &std::fs::read(directory.join("bank0-publication.json")).unwrap(),
         )

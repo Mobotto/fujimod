@@ -429,12 +429,30 @@ fn high_code_aliases_keep_shared_backing_dependencies() {
     }
     cpu.write_memory(0x1000, &0xd2800020u32.to_le_bytes())
         .unwrap();
+    cpu.write_memory(0x3000, &0x91000421u32.to_le_bytes())
+        .unwrap(); // add x1,x1,#1 on a separate backing page
     run(&cpu, high, 1);
     assert_eq!(value(&cpu, Register::X(0)), 1);
+    run(&cpu, 0x3000, 1);
+    assert_eq!(value(&cpu, Register::X(1)), 1);
+    let counter = |name| cpu.raw().exit_counters().unwrap()[name];
+    let translations = counter("translations");
+    let flushes = counter("translation_flushes");
+
+    // Rewrite the low alias; the high alias must observe the new code.
     cpu.write_memory(0x1000, &0xd2800040u32.to_le_bytes())
         .unwrap();
     run(&cpu, high, 1);
     assert_eq!(value(&cpu, Register::X(0)), 2);
+    let after_alias = counter("translations");
+    assert!(after_alias > translations);
+    assert_eq!(counter("translation_flushes"), flushes);
+
+    // The independent backing page must retain its warmed translation.
+    run(&cpu, 0x3000, 1);
+    assert_eq!(value(&cpu, Register::X(1)), 2);
+    assert_eq!(counter("translations"), after_alias);
+    assert_eq!(counter("translation_flushes"), flushes);
 }
 
 fn a32_code_rewritten_in_place_runs_the_new_code(base: u64) {
@@ -445,7 +463,8 @@ fn a32_code_rewritten_in_place_runs_the_new_code(base: u64) {
         .unwrap();
     let cpu = Core::new(raw, Memory::default()).unwrap();
     cpu.map_zeroed(0, 0x8000, 7).unwrap();
-    cpu.write_register(arm::CPSR, &0xd3u64.to_le_bytes()).unwrap();
+    cpu.write_register(arm::CPSR, &0xd3u64.to_le_bytes())
+        .unwrap();
     let words = |address: u64, words: &[u32]| {
         let bytes = words
             .iter()
@@ -462,10 +481,46 @@ fn a32_code_rewritten_in_place_runs_the_new_code(base: u64) {
     // routine: ldr r1, [pc, #8]; ldr r2, [pc, #8]; str r1, [r2]; bx r2; mov r0, #2; base
     words(
         routine,
-        &[0xe59f1008, 0xe59f2008, 0xe5821000, 0xe12fff12, 0xe3a00002, base as u32],
+        &[
+            0xe59f1008,
+            0xe59f2008,
+            0xe5821000,
+            0xe12fff12,
+            0xe3a00002,
+            base as u32,
+        ],
     );
     run(&cpu, base, 7);
     assert_eq!(value(&cpu, arm::CORE[0]), 2);
+}
+
+#[test]
+fn graph_mpidr_policy_preserves_interactive_exits_after_exact_runs() {
+    let raw = crate::test_support::library()
+        .open(Model::CortexA7, 1 << 20)
+        .unwrap();
+    let cpu = Core::new(raw, Memory::default()).unwrap();
+    cpu.map_zeroed(0x1000, 0x1000, 7).unwrap();
+    cpu.write_register(arm::CPSR, &0xd3u32.to_le_bytes())
+        .unwrap();
+    let mpidr = 0xee10_0fb0;
+    code(&cpu, &[mpidr]);
+    cpu.set_armv7a_affinity(0x8000_0001).unwrap();
+
+    cpu.select_armv7a_affinity_policy(ExecutionPolicy::Exact)
+        .unwrap();
+    assert!(matches!(run(&cpu, 0x1000, 1), Exit::Stopped));
+    assert_eq!(value(&cpu, arm::CORE[0]), 0x8000_0001);
+
+    cpu.select_armv7a_affinity_policy(ExecutionPolicy::Interactive)
+        .unwrap();
+    assert!(matches!(run(&cpu, 0x1000, 1), Exit::BeforeInstruction(word) if word == mpidr));
+    assert_eq!(cpu.instruction_progress(), Some(0));
+
+    cpu.select_armv7a_affinity_policy(ExecutionPolicy::Exact)
+        .unwrap();
+    assert!(matches!(run(&cpu, 0x1000, 1), Exit::Stopped));
+    assert_eq!(cpu.instruction_progress(), Some(1));
 }
 
 #[test]
@@ -496,7 +551,8 @@ fn code_rewritten_again_while_a_peer_has_not_flushed_runs_the_new_code() {
             cpu.map_backing(0, 0x4000, 7, NonNull::new(backing.as_ptr()).unwrap())
                 .unwrap()
         }
-        cpu.write_register(arm::CPSR, &0xd3u64.to_le_bytes()).unwrap();
+        cpu.write_register(arm::CPSR, &0xd3u64.to_le_bytes())
+            .unwrap();
         cpu
     };
     let cpu = core(shared.processor());
@@ -507,5 +563,40 @@ fn code_rewritten_again_while_a_peer_has_not_flushed_runs_the_new_code() {
             .unwrap();
         run(&cpu, 0, 1);
         assert_eq!(value(&cpu, arm::CORE[0]), u64::from(n));
+    }
+}
+
+#[test]
+fn a32_thumb_code_runs_one_counted_instruction_per_block() {
+    // ARM: add r0, pc, #1; bx r0. Thumb at 8: movs r1, #41; movs r2, #1; adds r1, r1, r2;
+    // movw r3, #5 (a 32-bit Thumb-2 instruction). Every budget stops after exactly that
+    // many instructions.
+    let halfwords: [u16; 5] = [0x2129, 0x2201, 0x1889, 0xf240, 0x0305];
+    let pcs = [0x4, 0x8, 0xa, 0xc, 0xe, 0x12];
+    for (budget, pc) in (1..).zip(pcs) {
+        let raw = crate::test_support::library()
+            .open(Model::CortexA7, 1 << 20)
+            .unwrap();
+        let cpu = Core::new(raw, Memory::default()).unwrap();
+        cpu.map_zeroed(0, 0x1000, 7).unwrap();
+        cpu.write_register(arm::CPSR, &0xd3u64.to_le_bytes())
+            .unwrap();
+        let mut bytes: Vec<u8> = [0xe28f0001u32, 0xe12fff10]
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect();
+        bytes.extend(halfwords.iter().flat_map(|h| h.to_le_bytes()));
+        cpu.write_memory(0, &bytes).unwrap();
+        run(&cpu, 0, budget);
+        assert_eq!(value(&cpu, Register::Pc) & !1, pc, "budget {budget}");
+        assert_eq!(
+            cpu.instruction_progress(),
+            Some(budget as u64),
+            "budget {budget}"
+        );
+        if budget >= 5 {
+            assert_eq!(value(&cpu, arm::CORE[1]), 42);
+        }
+        assert_eq!(value(&cpu, arm::CORE[3]), if budget == 6 { 5 } else { 0 });
     }
 }

@@ -78,7 +78,7 @@ impl Machine {
             .any(|&(a, b)| a < end && b > address)
     }
     pub fn range(address: u64, size: usize) -> Result<u64, String> {
-        if size == 0 || address % PAGE as u64 != 0 || size % PAGE != 0 {
+        if size == 0 || !address.is_multiple_of(PAGE as u64) || !size.is_multiple_of(PAGE) {
             return Err(format!(
                 "HVF mappings require nonempty {PAGE:#x}-aligned ranges"
             ));
@@ -116,14 +116,16 @@ impl Machine {
         if self.device_overlap(address, end) {
             return Err("RAM mapping overlaps a device on another CPU".into());
         }
-        if pointer == 0 || pointer % PAGE != 0 {
+        if pointer == 0 || !pointer.is_multiple_of(PAGE) {
             return Err("HVF backing must be 16 KiB aligned".into());
         }
         let mut maps = self.maps.lock().map_err(|_| "HVF maps poisoned")?;
-        if let Some(m) = maps.get(&address) {
-            if m.end == end && m.pointer == pointer && m.permissions == permissions {
-                return Ok(());
-            }
+        if let Some(m) = maps.get(&address)
+            && m.end == end
+            && m.pointer == pointer
+            && m.permissions == permissions
+        {
+            return Ok(());
         }
         if maps
             .range(..end)
@@ -167,15 +169,24 @@ impl Machine {
         )
     }
     pub fn alias_owned(
-        &self, address: u64, source: u64, bytes: usize, permissions: u32,
+        &self,
+        address: u64,
+        source: u64,
+        bytes: usize,
+        permissions: u32,
     ) -> Result<(), String> {
         let source_end = Self::range(source, bytes)?;
         let (pointer, allocation) = {
             let maps = self.maps.lock().map_err(|_| "HVF maps poisoned")?;
-            let (&base, mapping) = maps.range(..=source).next_back()
+            let (&base, mapping) = maps
+                .range(..=source)
+                .next_back()
                 .filter(|(_, mapping)| source_end <= mapping.end)
                 .ok_or("alias requires one contiguous mapped source range")?;
-            let allocation = mapping._allocation.clone().ok_or("alias requires VM-owned backing")?;
+            let allocation = mapping
+                ._allocation
+                .clone()
+                .ok_or("alias requires VM-owned backing")?;
             (mapping.pointer + (source - base) as usize, allocation)
         };
         self.map_owned(address, bytes, permissions, pointer, Some(allocation))
@@ -206,12 +217,14 @@ impl Machine {
             .collect()
     }
     pub fn overlaps(&self, address: u64, end: u64) -> Result<bool, String> {
+        // Disjoint mappings are ordered by base and by end.
         Ok(self
             .maps
             .lock()
             .map_err(|_| "HVF maps poisoned")?
             .range(..end)
-            .any(|(_, m)| m.end > address))
+            .next_back()
+            .is_some_and(|(_, m)| m.end > address))
     }
     fn segments(&self, address: u64, size: usize) -> Result<Vec<(usize, usize)>, String> {
         let end = address

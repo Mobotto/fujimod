@@ -95,16 +95,26 @@ pub fn generated_documents() -> BTreeMap<&'static str, Value> {
         ),
     );
     documents.insert(
-        "progress-override.generated.schema.json",
-        schema::<fujimod_catalog::progress::ProgressOverride>(
-            fujimod_catalog::progress::PROGRESS_OVERRIDE_SCHEMA_URI,
-        ),
-    );
-    documents.insert(
         "sd-boot-v2-autostart.generated.schema.json",
         schema::<fujimod_catalog::nand_boot::FirmwareNandBoot>(
             fujimod_catalog::nand_boot::NAND_BOOT_SCHEMA_URI,
         ),
+    );
+    documents.insert(
+        "rom-start.generated.schema.json",
+        schema::<fujimod_catalog::rom_start::FirmwareRomStart>(
+            fujimod_catalog::rom_start::ROM_START_SCHEMA_URI,
+        ),
+    );
+    documents.insert(
+        "nand-boot-rom.generated.schema.json",
+        schema::<fujimod_catalog::nand_boot_rom::NandBootRom>(
+            fujimod_catalog::nand_boot_rom::NAND_BOOT_ROM_SCHEMA_URI,
+        ),
+    );
+    documents.insert(
+        "service-workflow.generated.schema.json",
+        schema::<fujimod_catalog_workflows::Document>(fujimod_catalog_workflows::SCHEMA_URI),
     );
     documents.insert(
         "boot-patch.generated.schema.json",
@@ -155,8 +165,24 @@ pub fn generated_documents() -> BTreeMap<&'static str, Value> {
         ),
     );
     documents.insert(
-        "soc.schema.json",
-        schema::<fujimod_catalog::reference::Soc>("https://fujimod.com/schemas/soc.schema.json"),
+        "ip.schema.json",
+        schema::<fujimod_catalog::ip::Ip>(fujimod_catalog::ip::IP_SCHEMA_URI),
+    );
+    let mut soc =
+        schema::<fujimod_catalog::reference::Soc>("https://fujimod.com/schemas/soc.schema.json");
+    // A processor document lists no blocks; each block is its own record file.
+    if let Some(properties) = soc.get_mut("properties").and_then(Value::as_object_mut) {
+        properties.remove("blocks");
+    }
+    if let Some(required) = soc.get_mut("required").and_then(Value::as_array_mut) {
+        required.retain(|item| item != "blocks");
+    }
+    documents.insert("soc.schema.json", soc);
+    documents.insert(
+        "soc-block.schema.json",
+        schema::<fujimod_catalog::reference::SocBlockRecord>(
+            fujimod_catalog::reference::SOC_BLOCK_SCHEMA_URI,
+        ),
     );
     documents.insert(
         "part.schema.json",
@@ -182,6 +208,12 @@ pub fn generated_documents() -> BTreeMap<&'static str, Value> {
         "emulator-run-overlay.schema.json",
         schema::<fujimod_catalog_configuration::RunOverlay>(
             fujimod_catalog_configuration::RUN_OVERLAY_SCHEMA_URI,
+        ),
+    );
+    documents.insert(
+        "emulator-processor.schema.json",
+        schema::<fujimod_catalog_configuration::ProcessorEmulation>(
+            fujimod_catalog_configuration::PROCESSOR_EMULATION_SCHEMA_URI,
         ),
     );
     documents.insert(

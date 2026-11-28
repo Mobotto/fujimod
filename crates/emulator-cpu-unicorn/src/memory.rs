@@ -3,13 +3,43 @@
 //! device with program inspection or private RAM predicates.
 pub(crate) trait CodeOwner {
     fn watch_code(&self, address: u64, bytes: u64) -> Result<(), String>;
-    fn invalidate_code_page(&self, address: u64) -> Result<(), String>;
+    fn invalidate_backing_page(&self, backing_page: usize) -> Result<(), String>;
     fn prepare_code_write(&self) -> Result<(), String>;
 }
 use fujimod_emulator_cpu::ExecutionPolicy;
 use fujimod_emulator_cpu::exclusive;
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap as StdMap, HashSet as StdSet};
+use std::hash::{BuildHasherDefault, Hasher};
+
+/// Multiplicative hash for the small integer keys of the per-run lookups.
+/// The keys are processor ids and page numbers, never attacker chosen, so a
+/// keyed hash would only cost time on every run and block.
+#[derive(Default)]
+pub(crate) struct IntegerHasher(u64);
+impl Hasher for IntegerHasher {
+    fn finish(&self) -> u64 {
+        // The multiply leaves the low bits of a 4 KiB-aligned key zero, and
+        // the table indexes buckets by the low bits: rotate high bits down.
+        self.0.rotate_left(26)
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.0 = (self.0.rotate_left(5) ^ u64::from(byte)).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+    }
+    fn write_u32(&mut self, value: u32) {
+        self.write_u64(u64::from(value));
+    }
+    fn write_u64(&mut self, value: u64) {
+        self.0 = (self.0.rotate_left(5) ^ value).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+    fn write_usize(&mut self, value: usize) {
+        self.write_u64(value as u64);
+    }
+}
+pub(crate) type HashMap<K, V> = StdMap<K, V, BuildHasherDefault<IntegerHasher>>;
+type HashSet<K> = StdSet<K, BuildHasherDefault<IntegerHasher>>;
 use std::rc::{Rc, Weak};
 use std::sync::{Arc, Mutex};
 
@@ -80,13 +110,18 @@ impl Iterator for Chunks<'_> {
         None
     }
 }
+// Unicorn's store-watch bitmap uses 1 KiB regions, independent of the
+// 4 KiB backing pages used for code invalidation.
+const WATCH_BYTES: usize = 1024;
+const WATCHES_PER_PAGE: usize = 4096 / WATCH_BYTES;
+
 struct Page {
     bits: Box<[u64; 64]>,
+    watches: u8,
 }
 #[derive(Clone, Copy, PartialEq)]
 struct Invalidation {
     core: usize,
-    address: u64,
     backing: usize,
 }
 #[derive(Default)]
@@ -108,6 +143,9 @@ struct State {
 #[derive(Clone)]
 pub struct SharedMemory {
     state: Arc<Mutex<State>>,
+    /// `invalidations.len()`, republished whenever the state lock is released,
+    /// so the per-block check for pending invalidations takes no lock.
+    pending: Arc<std::sync::atomic::AtomicUsize>,
     monitors: exclusive::Shared,
     data_lines: Arc<std::sync::OnceLock<Arc<crate::rprofile::data_cache::Lines>>>,
 }
@@ -115,6 +153,7 @@ impl Default for SharedMemory {
     fn default() -> Self {
         Self {
             state: Arc::new(Mutex::new(State::default())),
+            pending: Arc::default(),
             monitors: Arc::new(Mutex::new(exclusive::Monitors::default())),
             data_lines: Arc::default(),
         }
@@ -185,6 +224,30 @@ impl Drop for RunReservation<'_> {
         self.memory.finish_run(self.core);
     }
 }
+/// The locked state; releasing it republishes the invalidation count.
+struct StateGuard<'a> {
+    guard: std::sync::MutexGuard<'a, State>,
+    pending: &'a std::sync::atomic::AtomicUsize,
+}
+impl std::ops::Deref for StateGuard<'_> {
+    type Target = State;
+    fn deref(&self) -> &State {
+        &self.guard
+    }
+}
+impl std::ops::DerefMut for StateGuard<'_> {
+    fn deref_mut(&mut self) -> &mut State {
+        &mut self.guard
+    }
+}
+impl Drop for StateGuard<'_> {
+    fn drop(&mut self) {
+        self.pending.store(
+            self.guard.invalidations.len(),
+            std::sync::atomic::Ordering::Release,
+        );
+    }
+}
 impl Default for Memory {
     fn default() -> Self {
         SharedMemory::default().processor()
@@ -195,11 +258,15 @@ impl Memory {
     pub fn shared(&self) -> SharedMemory {
         self.shared.clone()
     }
-    fn state(&self) -> std::sync::MutexGuard<'_, State> {
-        self.shared
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    fn state(&self) -> StateGuard<'_> {
+        StateGuard {
+            guard: self
+                .shared
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            pending: &self.shared.pending,
+        }
     }
     pub(crate) fn require_stopped(&self) -> Result<(), String> {
         if !Self::quiescent(&self.state()) {
@@ -310,6 +377,9 @@ impl Memory {
         let mut s = self.state();
         let id = s.cores.len();
         s.cores.push(true);
+        let capacity = s.cores.len().saturating_mul(s.pages.len());
+        let len = s.invalidations.len();
+        s.invalidations.reserve(capacity.saturating_sub(len));
         self.local.cores.borrow_mut().insert(id, core);
         id
     }
@@ -401,7 +471,8 @@ impl Memory {
         s.views.retain(|v| v.core != core);
         s.bindings.retain(|v| v.core != core);
         s.watches.retain(|(id, _)| *id != core);
-        s.invalidations.retain(|invalidation| invalidation.core != core);
+        s.invalidations
+            .retain(|invalidation| invalidation.core != core);
         s.cores[core] = false;
         self.local.cores.borrow_mut().remove(&core);
     }
@@ -423,18 +494,10 @@ impl Memory {
         };
         // A newly mapped alias must watch code already translated elsewhere.
         let State { pages, watches, .. } = &mut *s;
-        for &page in pages.keys() {
-            Self::aliases(&[view], page, watches);
+        for (&base, page) in pages.iter() {
+            Self::watch_aliases(&[view], base, page.watches, watches);
         }
         s.views.push(view);
-        // Translation-time reservation bounds all later code-write queues.
-        let capacity = s
-            .pages
-            .len()
-            .saturating_mul(s.views.len())
-            .saturating_mul(2);
-        let len = s.invalidations.len();
-        s.invalidations.reserve(capacity.saturating_sub(len));
         let capacity = s.views.len() * 4;
         let len = s.watches.len();
         s.watches.reserve(capacity.saturating_sub(len));
@@ -475,17 +538,21 @@ impl Memory {
             i += 1;
         }
     }
-    fn aliases(views: &[View], page: usize, out: &mut Vec<(usize, u64)>) {
-        for v in views {
-            let begin = page.max(v.pointer);
-            let end = (page + 4096).min(v.pointer + v.bytes);
-            if begin >= end {
+    fn watch_aliases(views: &[View], base: usize, watches: u8, out: &mut Vec<(usize, u64)>) {
+        let granule = WATCH_BYTES as u64;
+        for block in 0..WATCHES_PER_PAGE {
+            if watches & (1 << block) == 0 {
                 continue;
             }
-            let first = (v.address + (begin - v.pointer) as u64) >> 12;
-            let last = (v.address + (end - v.pointer - 1) as u64) >> 12;
-            for p in first..=last {
-                out.push((v.core, p << 12));
+            let start = base + block * WATCH_BYTES;
+            for view in views {
+                let begin = start.max(view.pointer);
+                let end = (start + WATCH_BYTES).min(view.pointer + view.bytes);
+                if begin < end {
+                    let first = (view.address + (begin - view.pointer) as u64) / granule;
+                    let last = (view.address + (end - view.pointer - 1) as u64) / granule;
+                    out.extend((first..=last).map(|page| (view.core, page * granule)));
+                }
             }
         }
     }
@@ -496,19 +563,14 @@ impl Memory {
             if begin >= end {
                 continue;
             }
-            let first = (v.address + (begin - v.pointer) as u64) >> 12;
-            let last = (v.address + (end - v.pointer - 1) as u64) >> 12;
-            for page in first..=last {
-                let invalidation = Invalidation {
-                    core: v.core,
-                    address: page << 12,
-                    backing,
-                };
-                // One queued invalidation covers every translation made
-                // before its processor flushes; do not grow the bounded queue.
-                if !out.contains(&invalidation) {
-                    out.push(invalidation);
-                }
+            let invalidation = Invalidation {
+                core: v.core,
+                backing,
+            };
+            // One backing-page invalidation covers every guest alias and every
+            // translation made before its processor flushes.
+            if !out.contains(&invalidation) {
+                out.push(invalidation);
             }
         }
     }
@@ -542,7 +604,7 @@ impl Memory {
                 .ok_or("empty exclusive range")??;
             let State { views, watches, .. } = &mut *s;
             for page in ((pointer & !4095)..=((pointer + bytes - 1) & !4095)).step_by(4096) {
-                Self::aliases(views, page, watches);
+                Self::watch_aliases(views, page, (1 << WATCHES_PER_PAGE) - 1, watches);
             }
         }
         self.apply_watches()
@@ -581,6 +643,7 @@ impl Memory {
             views,
             pages,
             watches,
+            cores,
             invalidations,
             ..
         } = &mut *s;
@@ -596,27 +659,22 @@ impl Memory {
                 let page_end = end.min(base + 4096);
                 let begin_offset = cursor - base;
                 let end_offset = page_end - base;
-                let inserted = match pages.entry(base) {
-                    std::collections::hash_map::Entry::Occupied(mut entry) => {
-                        Self::mark_code_range(
-                            entry.get_mut().bits.as_mut(),
-                            begin_offset,
-                            end_offset,
-                        );
-                        false
-                    }
-                    std::collections::hash_map::Entry::Vacant(entry) => {
-                        let mut page = Page {
-                            bits: Box::new([0; 64]),
-                        };
-                        Self::mark_code_range(page.bits.as_mut(), begin_offset, end_offset);
-                        entry.insert(page);
-                        true
-                    }
-                };
-                if inserted {
-                    Self::aliases(views, base, watches);
-                    let capacity = pages.len() * views.len() * 2;
+                let page_count = pages.len();
+                let page = pages.entry(base).or_insert_with(|| Page {
+                    bits: Box::new([0; 64]),
+                    watches: 0,
+                });
+                Self::mark_code_range(page.bits.as_mut(), begin_offset, end_offset);
+                let first = begin_offset / WATCH_BYTES;
+                let last = (end_offset - 1) / WATCH_BYTES;
+                let mask = ((1 << (last - first + 1)) - 1) << first;
+                let added = mask & !page.watches;
+                if added != 0 {
+                    page.watches |= added;
+                    Self::watch_aliases(views, base, added, watches);
+                }
+                if pages.len() != page_count {
+                    let capacity = pages.len().saturating_mul(cores.len());
                     invalidations.reserve(capacity.saturating_sub(invalidations.len()));
                 }
                 cursor = page_end;
@@ -654,7 +712,7 @@ impl Memory {
                 return Ok(());
             };
             if let Some(core) = core {
-                core.watch_code(page, 4096)?;
+                core.watch_code(page, WATCH_BYTES as u64)?;
             }
         }
     }
@@ -763,6 +821,14 @@ impl Memory {
         changed
     }
     pub(crate) fn flush_pending(&self) -> bool {
+        if self
+            .shared
+            .pending
+            .load(std::sync::atomic::Ordering::Acquire)
+            == 0
+        {
+            return false;
+        }
         let local = self.local.cores.borrow();
         self.state()
             .invalidations
@@ -817,8 +883,14 @@ impl Memory {
             let Some((invalidation, core)) = next else {
                 break;
             };
-            if let Some(core) = core {
-                core.invalidate_code_page(invalidation.address)?;
+            if let Some(core) = core
+                && let Err(error) = core.invalidate_backing_page(invalidation.backing)
+            {
+                let mut state = self.state();
+                if !state.invalidations.contains(&invalidation) {
+                    state.invalidations.push(invalidation);
+                }
+                return Err(error);
             }
         }
         Ok(())
@@ -828,6 +900,141 @@ impl Memory {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::{Cell, RefCell};
+
+    #[derive(Default)]
+    struct RecordingOwner {
+        watches: RefCell<Vec<(u64, u64)>>,
+        invalidation_attempts: RefCell<Vec<usize>>,
+        fail_next_invalidation: Cell<bool>,
+    }
+
+    impl CodeOwner for RecordingOwner {
+        fn watch_code(&self, address: u64, bytes: u64) -> Result<(), String> {
+            self.watches.borrow_mut().push((address, bytes));
+            Ok(())
+        }
+
+        fn invalidate_backing_page(&self, backing_page: usize) -> Result<(), String> {
+            self.invalidation_attempts.borrow_mut().push(backing_page);
+            if self.fail_next_invalidation.replace(false) {
+                return Err("injected backing invalidation failure".into());
+            }
+            Ok(())
+        }
+
+        fn prepare_code_write(&self) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    fn register_owner(memory: &Memory, owner: &Rc<RecordingOwner>) -> (usize, Rc<dyn CodeOwner>) {
+        let owner_ref: Rc<dyn CodeOwner> = owner.clone();
+        let id = memory.register(Rc::downgrade(&owner_ref));
+        (id, owner_ref)
+    }
+
+    #[test]
+    fn backing_invalidations_deduplicate_aliases_per_core_and_keep_alias_watches() {
+        const BACKING: usize = 0x80000;
+        let shared = SharedMemory::default();
+        let first = shared.processor();
+        let second = shared.processor();
+        let first_owner = Rc::new(RecordingOwner::default());
+        let second_owner = Rc::new(RecordingOwner::default());
+        let (first_id, _first_owner_ref) = register_owner(&first, &first_owner);
+        let (second_id, _second_owner_ref) = register_owner(&second, &second_owner);
+
+        first.map(first_id, 0x1000, BACKING, 4096, None);
+        first.map(first_id, 0x3000, BACKING, 4096, None);
+        second.map(second_id, 0x5000, BACKING, 4096, None);
+        second.map(second_id, 0x7000, BACKING, 4096, None);
+        first.note_code(first_id, 0x1000, 4).unwrap();
+        second.note_code(second_id, 0x5000, 4).unwrap();
+        first.apply_watches().unwrap();
+        second.apply_watches().unwrap();
+        let first_watches = first_owner.watches.borrow();
+        assert_eq!(first_watches.len(), 2);
+        assert!(first_watches.contains(&(0x1000, WATCH_BYTES as u64)));
+        assert!(first_watches.contains(&(0x3000, WATCH_BYTES as u64)));
+        let second_watches = second_owner.watches.borrow();
+        assert_eq!(second_watches.len(), 2);
+        assert!(second_watches.contains(&(0x5000, WATCH_BYTES as u64)));
+        assert!(second_watches.contains(&(0x7000, WATCH_BYTES as u64)));
+
+        assert!(first.backing_written(0, BACKING, 4).unwrap());
+        {
+            let state = shared.state.lock().unwrap();
+            assert_eq!(state.invalidations.len(), 2);
+            assert!(state.invalidations.capacity() >= state.cores.len() * state.pages.len());
+            assert!(
+                state
+                    .invalidations
+                    .iter()
+                    .any(|entry| { entry.core == first_id && entry.backing == BACKING })
+            );
+            assert!(
+                state
+                    .invalidations
+                    .iter()
+                    .any(|entry| { entry.core == second_id && entry.backing == BACKING })
+            );
+        }
+
+        first.flush().unwrap();
+        assert_eq!(*first_owner.invalidation_attempts.borrow(), [BACKING]);
+        assert!(second.flush_pending());
+        second.flush().unwrap();
+        assert_eq!(*second_owner.invalidation_attempts.borrow(), [BACKING]);
+        assert!(!second.flush_pending());
+    }
+
+    #[test]
+    fn failed_backing_invalidation_delivery_remains_queued_for_retry() {
+        const BACKING: usize = 0x90000;
+        let shared = SharedMemory::default();
+        let memory = shared.processor();
+        let owner = Rc::new(RecordingOwner::default());
+        let (id, _owner_ref) = register_owner(&memory, &owner);
+        memory.map(id, 0x1000, BACKING, 4096, None);
+        memory.note_code(id, 0x1000, 4).unwrap();
+        memory.apply_watches().unwrap();
+        owner.fail_next_invalidation.set(true);
+        assert!(memory.backing_written(0, BACKING, 4).unwrap());
+
+        assert!(matches!(
+            memory.flush(),
+            Err(error) if error.contains("injected backing invalidation failure")
+        ));
+        assert!(memory.flush_pending());
+        {
+            let state = shared.state.lock().unwrap();
+            assert_eq!(state.invalidations.len(), 1);
+            assert_eq!(state.invalidations[0].core, id);
+            assert_eq!(state.invalidations[0].backing, BACKING);
+        }
+
+        memory.flush().unwrap();
+        assert_eq!(*owner.invalidation_attempts.borrow(), [BACKING, BACKING]);
+        assert!(!memory.flush_pending());
+    }
+
+    #[test]
+    fn a_code_span_marks_only_the_overlapping_watch_regions_in_each_alias() {
+        let memory = Memory::default();
+        let backing = 0x10_0000;
+        memory.map(0, 0x1000, backing, 4096, None);
+        assert!(memory.note_code(0, 0x13fe, 4).unwrap());
+        assert!(!memory.note_code(0, 0x1400, 2).unwrap());
+        memory.map(1, 0x8400, backing, 4096, None);
+        assert_eq!(
+            memory.state().watches,
+            [(0, 0x1000), (0, 0x1400), (1, 0x8400), (1, 0x8800)]
+        );
+        assert!(!memory.written(1, 0x8c00, 4).unwrap());
+        assert!(memory.written(1, 0x8800, 1).unwrap());
+        assert!(!memory.note_code(0, 0x13fe, 4).unwrap());
+    }
 
     #[test]
     fn stopped_mapping_barrier_accepts_parked_cores_only() {

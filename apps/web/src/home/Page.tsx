@@ -11,8 +11,9 @@ import { cameraProgress } from '../ui/catalog-progress';
 import generations from '../../devices/generations.generated.json';
 import owners from '../../devices/owners.json';
 import { ReleaseNotes } from '../cameras/ReleaseNotes';
-import { releaseData } from '../release-data';
+import { loadLiveReleases, releaseData, releaseDate } from '../release-data';
 import { SiteFrame } from '../ui/SiteFrame';
+import { manualMenus } from '../docs/manual-routes';
 import { FeatureReels } from './FeatureReels';
 import { SdBootV2Download } from './sd-boot-v2/SdBootV2Download';
 import { recipeCatalog } from './sd-boot-v2/plan';
@@ -22,7 +23,6 @@ import { initialize } from 'fujimod';
 import { identify } from '../recovery/identify';
 import { EmulatorFeedback } from '@fujimod/emulator-ui/Feedback';
 import { ViewportControls } from '@fujimod/emulator-ui/ViewportControls';
-import { Icon } from '@fujimod/emulator-ui/ui/icons';
 import '../home/site.css';
 
 export default function Home() {
@@ -46,6 +46,7 @@ export default function Home() {
   });
   let viewer!: HTMLDivElement, workspace!: HTMLElement, lcd!: HTMLCanvasElement;
   onSettled(() => {
+    void loadLiveReleases();
     const app = startHome(state, setState, { viewer, workspace, lcd }, library);
     setRuntime(app);
     if (new URLSearchParams(location.search).has('feedback')) setFeedback({ event: 'feedback' });
@@ -72,23 +73,27 @@ export default function Home() {
           <ReleasePersonalNote />
           <FeatureReels recipeCount={recipeCatalog(state.release?.sd_card_files).length} />
           <section class="home-release">
+            <Show when={releaseData().current}>
+              {(release) => (
+                <h2 class="home-release-title">
+                  Fujimod {release().version}
+                  <time datetime={release().publishedAt}>
+                    {releaseDate.format(new Date(release().publishedAt))}
+                  </time>
+                </h2>
+              )}
+            </Show>
             <SdBootV2Download release={state.release} catalog={state.catalog.firmwares} />
-            <Show when={releaseData.current}>
+            <Show when={releaseData().current}>
               {(release) => (
                 <article class="home-release-notes">
-                  <h2>
-                    Fujimod {release().version}
-                    <time datetime={release().publishedAt}>
-                      {new Intl.DateTimeFormat('en-US', {
-                        dateStyle: 'long',
-                        timeZone: 'UTC',
-                      }).format(new Date(release().publishedAt))}
-                    </time>
-                  </h2>
-                  <ReleaseNotes title={`Fujimod ${release().version}`} text={release().notes} />
-                  <p class="home-release-history">
-                    <a href="/releases">All releases →</a>
+                  <p class="home-release-scope">
+                    These notes cover changes since the last release.{' '}
+                    <a href="/releases">See all releases</a>.{' '}
+                    <a href={manualMenus}>See the full features list in the manual</a>.
                   </p>
+                  <h3 class="home-release-notes-title">Release Notes</h3>
+                  <ReleaseNotes title={`Fujimod ${release().version}`} text={release().notes} />
                 </article>
               )}
             </Show>
@@ -115,8 +120,7 @@ export default function Home() {
                 disabled={state.cameraBusy}
                 onClick={() => void runtime()?.closeCamera()}
               >
-                <Icon name="power" size={14} />
-                Save & Exit
+                Close
               </button>
             </Show>
           </div>
@@ -170,23 +174,20 @@ export default function Home() {
             <Show when={state.promptVisible}>
               <CameraLauncher
                 ready={state.savedCamerasRead && library.ready()}
-                cameras={state.savedCameras}
-                library={library}
-                release={state.release}
                 supported={state.cameras}
                 busy={state.cameraBusy}
                 message={state.storageMessage}
                 error={state.storageError}
-                run={(firmware, mod, fresh) => void runtime()?.runCamera(firmware, mod, fresh)}
-                download={(firmware, format) => {
-                  const app = runtime();
-                  if (!app) return Promise.reject(Error('The launcher is not ready.'));
-                  return app.downloadFirmware(firmware, format);
-                }}
+                launch={(firmware) => void runtime()?.launch(firmware)}
               />
             </Show>
           </EmulatorWorkspace>
-          <CameraTable columns={generations} progress={cameraProgress} owners={owners} />
+          <CameraTable
+            columns={generations}
+            progress={cameraProgress}
+            owners={owners}
+            released={new Set(state.release?.firmwares.map((firmware) => firmware.id))}
+          />
         </main>
         <footer id="preview-credit" hidden={!state.idle}>
           <Show when={state.previewCredit}>

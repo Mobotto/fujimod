@@ -12,8 +12,7 @@ fn main() {
 
     // The XP5 SD loaders are prebuilt binary assets; their layouts become constants. The default
     // build is the card-resident loader; the internal-flash build serves a startup that keeps
-    // the installed flash attached; the read-only build only reads the RAM image into spare DRAM
-    // and checks it; the checked-redirect build is that plus one proven redirect.
+    // the installed flash attached. The compact build fits the X-E5 extension.
     loader(
         &root,
         &out,
@@ -24,55 +23,17 @@ fn main() {
     loader(
         &root,
         &out,
+        "sd-boot-v1-xp5-xe5-loader",
+        "xp5_xe5_loader.rs",
+        &[],
+    );
+    loader(
+        &root,
+        &out,
         "sd-boot-v1-xp5-internal-flash-loader",
         "xp5_internal_flash_loader.rs",
         &["setup_sd_internal_flash"],
     );
-    loader(
-        &root,
-        &out,
-        "sd-boot-v1-xp5-read-only-loader",
-        "xp5_read_only_loader.rs",
-        &["setup_sd_read_only"],
-    );
-    loader(
-        &root,
-        &out,
-        "sd-boot-v1-xp5-checked-redirect-loader",
-        "xp5_checked_redirect_loader.rs",
-        &["setup_sd_read_only", "setup_sd_redirect"],
-    );
-    // The copy-stub build: the checked-redirect build plus a stub written into dead padding of the
-    // stock reset image, and the stub's own image and parameter-block layout.
-    loader(
-        &root,
-        &out,
-        "sd-boot-v1-xp5-copy-stub-loader",
-        "xp5_copy_stub_loader.rs",
-        &["setup_sd_read_only", "setup_sd_redirect", "setup_sd_copy_stub"],
-    );
-    stub(&root, &out);
-}
-
-/// The copy stub's image (code, then a zero parameter block) and the offsets of its parameters.
-fn stub(root: &Path, out: &Path) {
-    let stem = "sd-boot-v1-xp5-copy-stub";
-    let image = root.join(format!("assets/{stem}.generated.bin"));
-    let layout = root.join(format!("assets/{stem}.generated.json"));
-    println!("cargo:rerun-if-changed={}", image.display());
-    println!("cargo:rerun-if-changed={}", layout.display());
-    let layout: serde_json::Value =
-        serde_json::from_slice(&fs::read(&layout).expect("XP5 copy stub layout")).unwrap();
-    assert_eq!(layout["schema"], 1, "XP5 copy stub layout schema");
-    let image_bytes = fs::metadata(&image).expect("XP5 copy stub image").len();
-    assert_eq!(layout["image_bytes"].as_u64(), Some(image_bytes), "XP5 copy stub image size");
-    let mut rust = format!("pub const IMAGE: &[u8] = include_bytes!({:?});
-", image.display().to_string());
-    for (name, offset) in layout["symbols"].as_object().unwrap() {
-        rust += &format!("pub const {}: usize = {:#x};
-", name.to_uppercase(), offset.as_u64().unwrap());
-    }
-    fs::write(out.join("xp5_copy_stub.rs"), rust).unwrap();
 }
 
 fn loader(root: &Path, out: &Path, stem: &str, output: &str, extra_symbols: &[&str]) {
@@ -97,8 +58,22 @@ pub const PRELUDE_STACK_MAX: usize = {};
         layout["prelude_stack_max"].as_u64().unwrap()
     );
     let symbols = layout["symbols"].as_object().unwrap();
+    let request = symbols["setup_sd_request"].as_u64().unwrap() as usize;
+    let bytes = fs::read(&image).expect("XP5 SD loader image");
+    let abi = u64::from_le_bytes(bytes[request..request + 8].try_into().unwrap());
+    let variant = match abi {
+        1 => "Sequential",
+        3 => "ZeroRuns",
+        _ => panic!("Unsupported XP5 SD request ABI {abi} in {stem}"),
+    };
+    rust += &format!(
+        "pub(super) const REQUEST_ABI: super::RequestAbi = super::RequestAbi::{variant};\n"
+    );
     for symbol in extra_symbols {
-        assert!(symbols.contains_key(*symbol), "XP5 SD loader lacks {symbol}");
+        assert!(
+            symbols.contains_key(*symbol),
+            "XP5 SD loader lacks {symbol}"
+        );
     }
     for (name, offset) in symbols {
         rust += &format!(

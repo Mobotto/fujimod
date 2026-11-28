@@ -39,11 +39,7 @@ pub struct Definition {
     #[serde(default)]
     pub memory_regions: Vec<super::memory::Region>,
     #[serde(default)]
-    pub initial_registers: Vec<Vec<(Register, u64)>>,
-    /// Explicit Cortex-A7 SCR/NSACR inputs, one per core. Empty preserves
-    /// backend defaults; this declaration is not a physical reset measurement.
-    #[serde(default)]
-    pub initial_security: Vec<InitialSecurity>,
+    pub initial_registers: Vec<Vec<(fujimod_emulator_cpu::Register, u64)>>,
     #[serde(default)]
     pub labels: Vec<u32>,
     #[serde(default)]
@@ -62,6 +58,9 @@ pub struct Definition {
     /// Immutable executable prefix of the connected XP4 NOR array.
     #[serde(default)]
     pub storage_immutable_prefix: Option<NorImmutablePrefix>,
+    /// Mutable NOR execution window, declared independently of normal mapped reads.
+    #[serde(default)]
+    pub storage_executable_range: Option<fujimod_emulator_xp4_storage::storage::ExecutableRange>,
     /// Declared controller and pad states under which CPU reads of the mapped
     /// NOR return array data; absent serves every mapped read.
     #[serde(default)]
@@ -69,6 +68,11 @@ pub struct Definition {
     /// Refuse every write-enable, erase and program request to the NOR.
     #[serde(default)]
     pub storage_write_protect: bool,
+    /// Declared array-relative extents that a synthetic experiment admits
+    /// mutation into. Requires strict read backing; contradicts whole-array
+    /// write protection. Empty preserves the existing behavior.
+    #[serde(default)]
+    pub storage_write_ranges: Vec<fujimod_emulator_xp4_storage::storage::WriteRange>,
     /// Bound external NOR reads to the supplied asset. Omitted preserves
     /// erased bytes beyond the asset; this does not declare chip capacity.
     #[serde(default)]
@@ -86,6 +90,9 @@ pub struct Definition {
     pub spi_inputs: Vec<(u64, bool)>,
     #[serde(default)]
     pub control_requests: Vec<(u64, u64)>,
+    /// Optional unmeasured delay for the single-word XP4 request acknowledgment.
+    #[serde(default)]
+    pub request_acknowledgment_ticks: Option<u64>,
     /// Explicit, unmeasured functional hypotheses; absent keeps strict refusal.
     #[serde(default)]
     pub xp4_functional_system_control: Option<fujimod_emulator_xp4_system::system_control::Config>,
@@ -99,6 +106,13 @@ pub struct Definition {
     /// channel is unchanged.
     #[serde(default)]
     pub storage_dma_audio: Option<fujimod_emulator_xp4_storage::storage::AudioPacing>,
+    /// Declared XP4 storage DMA channels that follow a linked descriptor
+    /// list, as an audio channel does, raising their IRQ at the end of the
+    /// list only (see
+    /// [`fujimod_emulator_xp4_storage::storage::DmaController::with_linked`]).
+    /// Absent, every channel is unchanged.
+    #[serde(default)]
+    pub storage_dma_linked: Vec<usize>,
     #[serde(default)]
     pub xpp_storage: Option<XppStorage>,
     #[serde(default)]
@@ -210,6 +224,19 @@ pub struct Definition {
     /// Optional exact uninterpreted output; requires the power SPI peer.
     #[serde(default)]
     pub power_spi_command_output: Option<fujimod_emulator_xp4_io::power_serial::ExactCommandOutput>,
+    /// Non-default bank declarations for the power SPI peer, as
+    /// `(bank, register, value)`. Bank-zero declarations stay in `power_spi`.
+    #[serde(default)]
+    pub power_spi_bank_inputs: Vec<(bool, u8, u16)>,
+    /// Admit the eye-sensor commit word at power register 38 bit 15, which is
+    /// the RTC alarm interrupt on bodies that do not opt in.
+    #[serde(default)]
+    pub power_spi_eye_commit: bool,
+    /// The in-body stabilizer controller as an SPI controller's input, with
+    /// its GPIO wiring (see `fujimod_emulator_xp4_io::stabilizer_link`).
+    /// Requires GPIO wiring.
+    #[serde(default)]
+    pub stabilizer_link: Option<fujimod_emulator_xp4_io::stabilizer_link::Config>,
     #[serde(default)]
     pub checksum_power_spi: Option<(
         u64,
@@ -229,8 +256,21 @@ pub struct Definition {
         (u16, u8),
         Option<(u64, u32, u64, u64, u64, String)>,
     )>,
+    /// An interrupt line the declared `imaging` sensor pulses at every frame
+    /// start, with no enable or status word (see
+    /// `fujimod_emulator_sensor_input::sensor::ImageRoutes::frame_start_pulse`);
+    /// absent by default. X-T3 5.11 movie recording waits for it (GIC 101,
+    /// entry 2 of the imaging interrupt table 0x149d2d4) to arm its 4K
+    /// V_TIMING timer.
+    #[serde(default)]
+    pub imaging_frame_start_pulse: Option<u32>,
     #[serde(default)]
     pub movdc: Vec<(u64, u32, u64, u64, u8)>,
+    /// Let the declared MOVDC outputs accept output format 1 (`+08 = 0x101`,
+    /// 10-bit 4:2:2 lines), which X-T3 5.11 programs for FHD movie recording; off
+    /// by default.
+    #[serde(default)]
+    pub movdc_packed10: bool,
     #[serde(default)]
     pub sd_clocks: Vec<(u64, u64)>,
     /// SD hosts with the card in their slot; each owns its page, clock halfword included.
@@ -355,6 +395,23 @@ pub struct StillEngine {
     /// `crate::still`). Absent, they develop with the declared sRGB law.
     #[serde(default)]
     pub firmware_color: bool,
+    /// RECC with `firmware_color` only: its still bands also apply the white
+    /// balance of the tone page's channel gains, relative to these declared
+    /// reference (R, G, B) gains at which the declared scene renders neutral
+    /// (opt-in, see `crate::still`). Absent, no white balance.
+    #[serde(default)]
+    pub firmware_white_balance: Option<[u32; 3]>,
+    /// RECC with `firmware_color` only: its still bands also scale their
+    /// chroma by the luma bands the firmware programs into the YCbCr page
+    /// (opt-in, see `crate::still`). Absent, no luma bands.
+    #[serde(default)]
+    pub firmware_luma_bands: bool,
+    /// RECC with `firmware_color` only: its still bands also pass their
+    /// chroma through the 2x2 chroma matrix the firmware programs and
+    /// switches on in the YCbCr page (opt-in, see `crate::still`). Absent, no
+    /// chroma matrix.
+    #[serde(default)]
+    pub firmware_chroma_matrix: bool,
 }
 
 /// The XP4 still DSP host interface: completion interrupt line and the
@@ -646,7 +703,9 @@ pub struct XppBoot {
 /// Explicit immutable NOR aperture policy.
 #[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct NorImmutablePrefix { pub bytes: usize }
+pub struct NorImmutablePrefix {
+    pub bytes: usize,
+}
 
 /// Initial values supported by the modeled GIC register interface.
 #[derive(Clone, Debug, Deserialize)]
@@ -665,15 +724,27 @@ pub struct GicCpuInitial {
 }
 
 impl GicInitial {
-    pub(super) fn apply(self, gic: &mut Gic, cores: usize) -> Result<(), String> {
-        if self.distributor_control > 1 || self.cpu_interfaces.len() != cores
-            || self.cpu_interfaces.iter().any(|cpu| cpu.control > 1
-                || cpu.priority_mask > 255 || cpu.binary_point > 7) {
+    pub(super) fn apply(
+        self,
+        gic: &mut fujimod_emulator_ip_arm::gicv2::Gic,
+        cores: usize,
+    ) -> Result<(), String> {
+        if self.distributor_control > 1
+            || self.cpu_interfaces.len() != cores
+            || self
+                .cpu_interfaces
+                .iter()
+                .any(|cpu| cpu.control > 1 || cpu.priority_mask > 255 || cpu.binary_point > 7)
+        {
             return Err("Invalid initial GIC registers or CPU interface count".into());
         }
         gic.access(0, true, 0, 4, true, self.distributor_control)?;
         for (core, cpu) in self.cpu_interfaces.into_iter().enumerate() {
-            for (offset, value) in [(0, cpu.control), (4, cpu.priority_mask), (8, cpu.binary_point)] {
+            for (offset, value) in [
+                (0, cpu.control),
+                (4, cpu.priority_mask),
+                (8, cpu.binary_point),
+            ] {
                 gic.access(core, false, offset, 4, true, value)?;
             }
         }

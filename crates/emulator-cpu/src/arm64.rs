@@ -64,10 +64,17 @@ pub fn system_register(name: &str) -> Result<super::arm::SystemRegister, String>
         "CNTV_CTL_EL0" => 0xdf19,
         "CNTV_CVAL_EL0" => 0xdf1a,
         "SP_EL1" => 0xe208,
+        "SP_EL3" => 0xf208,
+        "SPSR_EL3" => 0xf200,
+        "ELR_EL3" => 0xf201,
+        "SCR_EL3" => 0xf080,
+        "VBAR_EL3" => 0xf600,
         "ICC_PMR_EL1" => 0xc230,
         "ICC_IGRPEN0_EL1" => 0xc666,
         "ICC_IGRPEN1_EL1" => 0xc667,
         "ICC_SRE_EL1" => 0xc665,
+        "ICC_SRE_EL2" => 0xe64d,
+        "ICC_IGRPEN1_EL3" => 0xf667,
         _ => u16::from_str_radix(name.trim_start_matches("0x"), 16)
             .map_err(|_| format!("unknown sysreg {name}"))?,
     };
@@ -309,7 +316,7 @@ pub struct Transfer {
 pub struct LoadStore {
     pub load: bool,
     pub simd: bool,
-    pub transfers: Vec<Transfer>,
+    pub transfers: arrayvec::ArrayVec<Transfer, 2>,
     pub writeback: Option<(u8, u64)>,
 }
 fn sx(v: u64, b: u32) -> i64 {
@@ -333,7 +340,7 @@ pub fn decode_load_store(
     let mut out = LoadStore {
         load: false,
         simd: w & (1 << 26) != 0,
-        transfers: Vec::new(),
+        transfers: arrayvec::ArrayVec::new(),
         writeback: None,
     };
     let (address, signed, wide, bytes);
@@ -457,9 +464,40 @@ pub fn decode_load_store(
     Ok(out)
 }
 
+/// Data cache clean, or clean and invalidate, by virtual address: `DC CVAC`, `CVAU`, `CVAP`,
+/// `CVADP` and `CIVAC`. Each writes a cached line back, so on a device it has no effect when
+/// every access already reached the device as it executed. `DC IVAC`, which discards a line,
+/// and `DC ZVA`, which stores, are not cleans.
+pub fn is_data_cache_clean_by_va(word: u32) -> bool {
+    word & 0xffff_f0e0 == 0xd50b_7020 && matches!((word >> 8) & 0xf, 10..=14)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn data_cache_cleans_by_address_and_nothing_else() {
+        for word in [
+            0xd50b7a21, // dc cvac, x1
+            0xd50b7b21, // dc cvau, x1
+            0xd50b7c21, // dc cvap, x1
+            0xd50b7d21, // dc cvadp, x1
+            0xd50b7e21, // dc civac, x1
+            0xd50b7e24, // dc civac, x4
+        ] {
+            assert!(is_data_cache_clean_by_va(word), "{word:#010x}");
+        }
+        for word in [
+            0xd5087621, // dc ivac, x1
+            0xd50b7421, // dc zva, x1
+            0xd50b7e61, // dc cigvac, x1
+            0xd50b7521, // ic ivau, x1
+            0xd5033f9f, // dsb sy
+            0xf9400020, // ldr x0, [x1]
+        ] {
+            assert!(!is_data_cache_clean_by_va(word), "{word:#010x}");
+        }
+    }
     #[test]
     fn exclusive_encodings_and_refusals() {
         for (load, store, bytes, pair) in [
@@ -489,6 +527,25 @@ mod tests {
         } else {
             0x1000 + r as u64 * 16
         })
+    }
+    #[test]
+    fn el3_system_register_names_resolve_to_their_encodings() {
+        for (name, encoding) in [
+            ("SP_EL3", 0xf208),
+            ("SPSR_EL3", 0xf200),
+            ("ELR_EL3", 0xf201),
+            ("SCR_EL3", 0xf080),
+            ("VBAR_EL3", 0xf600),
+        ] {
+            assert_eq!(system_register(name).unwrap().encoding().unwrap(), encoding);
+            assert_eq!(
+                system_register(&name.to_ascii_lowercase())
+                    .unwrap()
+                    .encoding()
+                    .unwrap(),
+                encoding
+            );
+        }
     }
     #[test]
     fn indexed_and_pair() {
@@ -630,7 +687,13 @@ mod framework_tests {
     #[test]
     fn higher_exception_level_gic_registers_are_framework_instructions() {
         // MSR/MRS ICC_SRE_EL2 and ICC_IGRPEN1_EL3 with x0, and ICC_SRE_EL3 as the control.
-        for word in [0xd51cc9a0u32, 0xd53cc9a0, 0xd51ecce0, 0xd53ecce0, 0xd51ecca0] {
+        for word in [
+            0xd51cc9a0u32,
+            0xd53cc9a0,
+            0xd51ecce0,
+            0xd53ecce0,
+            0xd51ecca0,
+        ] {
             assert!(framework_instruction(word), "{word:#010x}");
         }
         // TTBR0_EL1 is not one.

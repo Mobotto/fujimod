@@ -16,8 +16,8 @@ use fujimod_emulator_session::card::{CardState, CardTree};
 use jit::{JitSelection, JitStatistics};
 use lifecycle::BootInput;
 use results::{
-    CardFile, Checkpoint, DeviceStates, DeviceWorkers, ErrorReport, InputLog, Point,
-    Preview, Profile, SavedMedia, SessionSnapshot, SessionState, TouchPhase, UsbStatus,
+    CardFile, Checkpoint, DeviceStates, DeviceWorkers, ErrorReport, InputLog, Point, Preview,
+    Profile, SavedMedia, SessionSnapshot, SessionState, TouchPhase, UsbStatus,
 };
 use serde::{Deserialize, Serialize};
 pub use session::Session;
@@ -133,6 +133,9 @@ pub fn memory_bytes() -> f64 {
 #[wasm_bindgen]
 #[derive(Clone, Copy)]
 pub struct Status {
+    /// Whether the modeled power controller is supplying the board.
+    #[wasm_bindgen(readonly, js_name = supplyOn)]
+    pub supply_on: bool,
     #[wasm_bindgen(readonly)]
     pub ticks: u64,
     #[wasm_bindgen(readonly)]
@@ -323,10 +326,6 @@ impl Camera {
             message: error.message,
             guest: true,
         })
-    }
-    /// Queue a physical key edge at guest tick `at` (resolved bodies).
-    pub fn input(&mut self, key: &str, pressed: bool, at: u64) -> Result<(), Failure> {
-        self.with(|s| s.input(key, pressed, at))
     }
     pub fn status(&self) -> Status {
         self.session.status()

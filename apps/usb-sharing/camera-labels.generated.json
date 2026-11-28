@@ -1,7 +1,19 @@
 {
+  "gfx100rf-112": {
+    "name": "gfx100rf",
+    "description": "Fujifilm GFX100RF (X-Processor 5)"
+  },
   "gfx100rf-113": {
     "name": "gfx100rf",
     "description": "Fujifilm GFX100RF"
+  },
+  "gfx100rf-114": {
+    "name": "gfx100rf",
+    "description": "Fujifilm GFX100RF (X-Processor 5)"
+  },
+  "gfx100s-213": {
+    "name": "gfx100s",
+    "description": "Fujifilm GFX100S (X-Processor 4)"
   },
   "gfx50r-311": {
     "name": "gfx-50r",
@@ -21,7 +33,7 @@
   },
   "x100f-212": {
     "name": "x100f",
-    "description": "Fujifilm X100F"
+    "description": "Fujifilm X100F (X-Processor Pro)"
   },
   "x100s-121": {
     "name": "x100s",
@@ -69,7 +81,7 @@
   },
   "xa3-222": {
     "name": "x-a3",
-    "description": "Fujifilm X-A3"
+    "description": "Fujifilm X-A3 (EXR Processor 2)"
   },
   "xa5-203": {
     "name": "x-a5",
@@ -117,11 +129,15 @@
   },
   "xh2-530": {
     "name": "x-h2",
-    "description": "Fujifilm X-H2"
+    "description": "Fujifilm X-H2 (X-Processor 5)"
+  },
+  "xh2-533": {
+    "name": "x-h2",
+    "description": "Fujifilm X-H2 (X-Processor 5)"
   },
   "xh2s-730": {
     "name": "x-h2s",
-    "description": "Fujifilm X-H2S"
+    "description": "Fujifilm X-H2S (X-Processor 5)"
   },
   "xhalf-200": {
     "name": "x-half",

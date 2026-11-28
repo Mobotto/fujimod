@@ -31,6 +31,22 @@ pub struct ResolvedConfiguration {
 }
 
 impl ResolvedConfiguration {
+    /// The measured power-on RAM byte: a body's own measurement, else its
+    /// processor's DRAM region.
+    pub fn power_on_ram_fill(&self) -> Option<u8> {
+        self.reference
+            .body
+            .power_on_ram_fill
+            .as_ref()
+            .map(|fill| fill.byte)
+            .or_else(|| self.reference.soc.power_on_ram_fill())
+    }
+
+    /// The emulation choices declared for the selected processor.
+    pub fn processor_emulation(&self) -> Result<ProcessorEmulation, String> {
+        ProcessorEmulation::bundled(&self.reference.soc.id)
+    }
+
     /// Load a bundled run configuration and resolve all selected catalog IDs.
     pub fn bundled(id: &str) -> Result<Self, String> {
         let configuration = RunConfiguration::bundled(id)?;
@@ -48,16 +64,28 @@ impl ResolvedConfiguration {
 
     /// Apply an explicit engine choice after catalog overlays have resolved.
     pub fn override_engine(&mut self, engine: RunEngine) -> Result<(), String> {
-        if self.configuration.execution.is_none() && matches!(self.reference.soc.id.as_str(), "xp4" | "xpp") {
+        if self.configuration.execution.is_none()
+            && matches!(self.reference.soc.id.as_str(), "xp4" | "xpp")
+        {
             self.configuration.execution = Some(RunExecution {
                 mode: RunExecutionMode::Strict,
                 engine,
                 quantum: 1000,
-                instructions_per_tick: RunInstructionRate { numerator: 1, denominator: 1 },
+                instructions_per_tick: RunInstructionRate {
+                    numerator: 1,
+                    denominator: 1,
+                },
             });
         }
-        self.configuration.execution.as_mut()
-            .ok_or_else(|| format!("configuration {} declares no execution policy", self.configuration.id))?
+        self.configuration
+            .execution
+            .as_mut()
+            .ok_or_else(|| {
+                format!(
+                    "configuration {} declares no execution policy",
+                    self.configuration.id
+                )
+            })?
             .engine = engine;
         Ok(())
     }
@@ -110,6 +138,7 @@ impl ResolvedConfiguration {
         validate_selection(&configuration, &reference)?;
         let mut applied = BTreeSet::new();
         let mut changed = BTreeSet::new();
+        let mut selected_hardware = false;
         configuration.overlays.clear();
         for overlay_id in overlay_ids {
             if !applied.insert(overlay_id.as_str()) {
@@ -125,6 +154,7 @@ impl ResolvedConfiguration {
                         return Err("run overlays select a device preset more than once".into());
                     }
                     preset.validate()?;
+                    selected_hardware |= preset.hardware_selection.is_some();
                     if let Some(base) = &configuration.preset {
                         if preset.execution_scope.is_none() {
                             preset.execution_scope = base.execution_scope.clone();
@@ -185,7 +215,10 @@ impl ResolvedConfiguration {
                     }
                     configuration.preset = Some(preset);
                 }
-                RunOverlayChange::UsbConnection { connected } => {
+                RunOverlayChange::UsbConnection {
+                    connected,
+                    hardware_selection,
+                } => {
                     if !changed.insert("usb") {
                         return Err("run overlays change USB connection more than once".into());
                     }
@@ -195,6 +228,36 @@ impl ResolvedConfiguration {
                         ));
                     };
                     inputs.usb.connected = connected;
+                    if let Some(selection) = hardware_selection {
+                        let preset = configuration.preset.as_mut().ok_or_else(|| {
+                            format!(
+                                "run overlay {overlay_id} selects hardware for a run without a preset"
+                            )
+                        })?;
+                        preset.hardware_selection = Some(selection);
+                        selected_hardware = true;
+                    }
+                }
+                RunOverlayChange::Settings { requested } => {
+                    let Some(RunInputs::Exr2(inputs)) = &mut configuration.inputs else {
+                        return Err(format!(
+                            "run overlay {overlay_id} requires declared EXR2 settings"
+                        ));
+                    };
+                    let settings = inputs.settings.as_mut().ok_or_else(|| {
+                        format!("run overlay {overlay_id} requires declared power-on settings")
+                    })?;
+                    for (name, value) in requested {
+                        if settings
+                            .requested
+                            .insert(name.clone(), value.clone())
+                            .is_some()
+                        {
+                            return Err(format!(
+                                "run overlay {overlay_id} requests setting {name} twice"
+                            ));
+                        }
+                    }
                 }
                 RunOverlayChange::Start { start } => {
                     if !changed.insert("start") {
@@ -232,12 +295,52 @@ impl ResolvedConfiguration {
             }
             configuration.overlays.push(overlay.id);
         }
+        if selected_hardware {
+            check_overlay_hardware(&configuration, &reference)?;
+        }
         validate_selection(&configuration, &reference)?;
         Ok(Self {
             configuration,
             reference,
         })
     }
+}
+
+/// A run overlay may replace a hardware fact only when its evidence is a stand-in.
+fn check_overlay_hardware(
+    configuration: &RunConfiguration,
+    selection: &ResolvedSelection,
+) -> Result<(), String> {
+    let Some(machine) = configuration
+        .preset
+        .as_ref()
+        .and_then(|preset| preset.hardware_selection.as_ref())
+    else {
+        return Ok(());
+    };
+    let Some(profile) = selection
+        .body
+        .hardware
+        .as_ref()
+        .and_then(|body| body.profiles.get(&machine.body_profile_id))
+    else {
+        return Ok(());
+    };
+    for override_ in &profile.block_overrides {
+        let block = selection
+            .soc
+            .blocks
+            .iter()
+            .find(|block| block.id == override_.block_id)
+            .ok_or_else(|| {
+                format!(
+                    "run overlay changes missing processor block {}",
+                    override_.block_id
+                )
+            })?;
+        block.require_stand_in_override("device")?;
+    }
+    Ok(())
 }
 
 /// Check that every run-input identity exists in the selected hardware.
@@ -574,30 +677,22 @@ pub fn validate_selection(
     Ok(())
 }
 
-/// Resolve both profile identities against already selected reference records.
+/// Resolve the selected hardware profile identities against already selected
+/// reference records. A processor may declare no profiles at all.
 fn hardware_profiles<'a>(
     choice: &HardwareSelection,
     selection: &'a ResolvedSelection,
-) -> Result<
-    (
-        &'a fujimod_catalog::profiles::SocProfile,
-        &'a fujimod_catalog::profiles::BodyProfile,
-    ),
-    String,
-> {
-    fujimod_catalog_identity::validate_id(&choice.soc_profile_id)?;
+) -> Result<&'a fujimod_catalog::profiles::BodyProfile, String> {
     fujimod_catalog_identity::validate_id(&choice.body_profile_id)?;
-    let soc = selection
-        .soc
-        .hardware
-        .as_ref()
-        .and_then(|hardware| hardware.profiles.get(&choice.soc_profile_id))
-        .ok_or_else(|| {
-            format!(
-                "SoC {} has no hardware profile {}",
-                selection.soc.id, choice.soc_profile_id
-            )
-        })?;
+    if let Some(id) = &choice.soc_profile_id {
+        fujimod_catalog_identity::validate_id(id)?;
+        selection
+            .soc
+            .hardware
+            .as_ref()
+            .and_then(|hardware| hardware.profiles.get(id))
+            .ok_or_else(|| format!("SoC {} has no hardware profile {id}", selection.soc.id))?;
+    }
     let body = selection
         .body
         .hardware
@@ -609,7 +704,7 @@ fn hardware_profiles<'a>(
                 selection.body.id, choice.body_profile_id
             )
         })?;
-    Ok((soc, body))
+    Ok(body)
 }
 
 fn scene_selection(scene: &RunScene, selection: &ResolvedSelection) -> Result<(), String> {
@@ -712,7 +807,9 @@ fn ladder_inputs_selection(
             .ladders
             .iter()
             .find(|ladder| ladder.wire == wire)
-            .ok_or_else(|| format!("application ladder input {wire:?}: body {body} declares no such ladder"))?;
+            .ok_or_else(|| {
+                format!("application ladder input {wire:?}: body {body} declares no such ladder")
+            })?;
         if ladder.released.is_some() {
             return Err(format!(
                 "application ladder input {wire:?}: body {body} already declares its released value"
@@ -724,7 +821,11 @@ fn ladder_inputs_selection(
                 input.released, ladder.levels
             ));
         }
-        if let Some(rung) = ladder.rungs.iter().find(|rung| rung.contains(input.released)) {
+        if let Some(rung) = ladder
+            .rungs
+            .iter()
+            .find(|rung| rung.contains(input.released))
+        {
             return Err(format!(
                 "application ladder input {wire:?}: released value {} lies in the band of {}",
                 input.released, rung.control_id
@@ -821,6 +922,31 @@ mod tests {
     }
 
     #[test]
+    fn usb_overlay_selects_the_hardware_that_models_the_attached_port() {
+        let base = ResolvedConfiguration::bundled("x70-110-rec").unwrap();
+        assert_eq!(
+            base.configuration
+                .preset
+                .as_ref()
+                .and_then(|preset| preset.hardware_selection.as_ref())
+                .map(|hardware| hardware.body_profile_id.as_str()),
+            Some("x70")
+        );
+        let resolved =
+            ResolvedConfiguration::with_overlays("x70-110-rec", &["x70-110-rec-usb".into()])
+                .unwrap();
+        assert_eq!(
+            resolved
+                .configuration
+                .preset
+                .as_ref()
+                .and_then(|preset| preset.hardware_selection.as_ref())
+                .map(|hardware| hardware.body_profile_id.as_str()),
+            Some("x70-110-browser-usb")
+        );
+    }
+
+    #[test]
     fn browser_camera_overlay_declares_card_still_capture_and_preview() {
         let resolved =
             ResolvedConfiguration::with_overlays("x70-110-rec", &["x70-110-browser-camera".into()])
@@ -900,6 +1026,32 @@ mod tests {
     }
 
     #[test]
+    fn overlay_hardware_overrides_need_stand_in_evidence() {
+        let config = RunConfiguration::bundled("xt20-211").unwrap();
+        let catalog = ReferenceCatalog::bundled().unwrap();
+        let mut selection = catalog.resolve("xt20", "xt20-211").unwrap();
+        let overrides = selection.body.hardware.as_ref().unwrap().profiles["xt20-discovery"]
+            .block_overrides
+            .clone();
+        assert!(!overrides.is_empty());
+        let error = check_overlay_hardware(&config, &selection).unwrap_err();
+        assert!(error.contains("not a stand-in"), "{error}");
+        for block in &mut selection.soc.blocks {
+            if overrides
+                .iter()
+                .any(|override_| override_.block_id == block.id)
+            {
+                block.evidence = vec![fujimod_catalog::provenance::Evidence {
+                    kind: fujimod_catalog::provenance::EvidenceKind::StandIn,
+                    firmware_ids: vec![],
+                    addresses: vec![],
+                }];
+            }
+        }
+        check_overlay_hardware(&config, &selection).unwrap();
+    }
+
+    #[test]
     fn run_ladder_inputs_name_body_register_ladders_with_key_free_values() {
         let config = RunConfiguration::bundled("xt5-431").unwrap();
         let catalog = ReferenceCatalog::bundled().unwrap();
@@ -914,23 +1066,37 @@ mod tests {
             let error = validate_selection(&invalid, &selection).unwrap_err();
             assert!(error.contains(needle), "{error}");
         };
-        let register = |register| fujimod_catalog_controls::LadderWire::PowerControllerRegister {
-            register,
-        };
-        refused(&|ladders| ladders[0].released = 554, "lies in the band of menu_ok_button");
-        refused(&|ladders| ladders[0].released = 1024, "exceeds its 1024 levels");
-        refused(&|ladders| ladders[0].wire = register(0x36), "declares no such ladder");
+        let register =
+            |register| fujimod_catalog_controls::LadderWire::PowerControllerRegister { register };
+        refused(
+            &|ladders| ladders[0].released = 554,
+            "lies in the band of menu_ok_button",
+        );
+        refused(
+            &|ladders| ladders[0].released = 1024,
+            "exceeds its 1024 levels",
+        );
+        refused(
+            &|ladders| ladders[0].wire = register(0x36),
+            "declares no such ladder",
+        );
         refused(
             &|ladders| ladders[0].wire = fujimod_catalog_controls::LadderWire::Adc { channel: 1 },
             "ADC block input's sample",
         );
-        refused(&|ladders| ladders[1].wire = register(0x34), "repeats ladder");
+        refused(
+            &|ladders| ladders[1].wire = register(0x34),
+            "repeats ladder",
+        );
         refused(&|ladders| ladders[0].basis = " ".into(), "needs a basis");
 
         let mut declared = selection.clone();
         declared.physical_controls.as_mut().unwrap()["ladders"][3]["released"] = 1000.into();
         let error = validate_selection(&config, &declared).unwrap_err();
-        assert!(error.contains("already declares its released value"), "{error}");
+        assert!(
+            error.contains("already declares its released value"),
+            "{error}"
+        );
 
         let mut bare = config.clone();
         let Some(RunInputs::Xp5(inputs)) = bare.inputs.as_mut() else {

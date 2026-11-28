@@ -1,8 +1,8 @@
-use fujimod_catalog_configuration::RunEngine;
 use super::*;
-use fujimod_emulator_devices::{Cx, Device};
+use fujimod_catalog_configuration::RunEngine;
 use fujimod_emulator_cpu::Model;
 use fujimod_emulator_cpu_unicorn::Library;
+use fujimod_emulator_devices::{Cx, Device};
 use std::sync::{Arc, Mutex};
 #[derive(Default)]
 struct Probe {
@@ -23,13 +23,18 @@ impl Device for Timer {
     fn read(&mut self, cx: &mut Cx<'_>, address: u64, _: u8) -> u64 {
         let mut p = self.0.lock().unwrap();
         p.calls.push((cx.now(), address));
-        if let Some(generation) = &mut p.publication { *generation += 1; }
+        if let Some(generation) = &mut p.publication {
+            *generation += 1;
+        }
         p.value
     }
     fn write(&mut self, cx: &mut Cx<'_>, _: u64, _: u8, value: u64) {
         let mut p = self.0.lock().unwrap();
         if (p.value != value || p.due != Some(cx.now() + 5))
-            && let Some(generation) = &mut p.publication { *generation += 1; }
+            && let Some(generation) = &mut p.publication
+        {
+            *generation += 1;
+        }
         p.value = value;
         p.due = Some(cx.now() + 5);
     }
@@ -42,7 +47,9 @@ impl Device for Timer {
             p.due = None;
             p.value += 1;
             p.calls.push((cx.now(), 0));
-            if let Some(generation) = &mut p.publication { *generation += 1; }
+            if let Some(generation) = &mut p.publication {
+                *generation += 1;
+            }
         }
     }
     fn save(&self) -> Value {
@@ -203,7 +210,8 @@ fn strict_unknown_refuses_and_discovery_retains_evidence() {
 #[test]
 fn factory_owns_alias_backing_and_maps_peripherals_to_physical_bus_addresses() {
     use factory::*;
-    let options = || Options::new(RunEngine::Unicorn).with_translation_cache_size_bytes(1024 * 1024);
+    let options =
+        || Options::new(RunEngine::Unicorn).with_translation_cache_size_bytes(1024 * 1024);
     let graph = || Graph {
         decoders: vec![],
         processors: vec![Processor {
@@ -212,6 +220,7 @@ fn factory_owns_alias_backing_and_maps_peripherals_to_physical_bus_addresses() {
             model: Model::CortexR5F,
             registers: vec![(Register::Pc, 0x10000)],
             released: true,
+            parked_until_sgi: false,
         }],
         dma_mappings: vec![crate::board::memory::BusMapping::ram(0x10000, 0x4000)],
         ram: vec![Ram {
@@ -391,6 +400,7 @@ fn pausing_inside_a_quantum_preserves_multicore_interleaving() {
                     model: Model::CortexR5F,
                     registers: vec![(Register::Pc, 0x10000)],
                     released: true,
+                    parked_until_sgi: false,
                 })
                 .collect(),
             dma_mappings: vec![crate::board::memory::BusMapping::ram(0x10000, 0x4000)],
@@ -460,6 +470,7 @@ fn mprofile_systick_wakes_wfi_and_executes_a_real_exception_handler() {
                 model: Model::CortexM4,
                 registers: vec![],
                 released: true,
+                parked_until_sgi: false,
                 rprofile: None,
                 mprofile: Some(super::mprofile::Config {
                     clock_hz: 1_000_000_000,
@@ -529,11 +540,100 @@ fn mprofile_systick_wakes_wfi_and_executes_a_real_exception_handler() {
     assert_eq!(run(8), run(64));
 }
 
+#[test]
+fn device_reset_cancels_a_released_mprofile_timer_deadline() {
+    use factory::*;
+    struct ResetAtDeadline(bool);
+    impl Device for ResetAtDeadline {
+        fn name(&self) -> &'static str {
+            "reset-at-deadline"
+        }
+        fn read(&mut self, _: &mut Cx<'_>, _: u64, _: u8) -> u64 {
+            0
+        }
+        fn write(&mut self, _: &mut Cx<'_>, _: u64, _: u8, _: u64) {}
+        fn next_deadline(&self, _: u64) -> Option<u64> {
+            (!self.0).then_some(108)
+        }
+        fn advance(&mut self, cx: &mut Cx<'_>) {
+            self.0 = true;
+            cx.reset_core(0, true).unwrap();
+        }
+    }
+    let graph = Graph {
+        decoders: vec![],
+        processors: vec![Processor {
+            model: Model::CortexM4,
+            registers: vec![],
+            released: true,
+            parked_until_sgi: false,
+            rprofile: None,
+            mprofile: Some(super::mprofile::Config {
+                clock_hz: 1_000_000_000,
+                board_ticks_per_second: 1_000_000_000,
+                vector_base: 0,
+            }),
+        }],
+        dma_mappings: vec![crate::board::memory::BusMapping::ram(0, 0x4000)],
+        ram: vec![Ram {
+            base: 0,
+            size: 0x4000,
+        }],
+        mappings: vec![MemoryMap {
+            core: 0,
+            address: 0,
+            physical: 0,
+            size: 0x4000,
+            permissions: 7,
+        }],
+        peripherals: vec![],
+        instructions_per_tick: Ratio::new(1, 1).unwrap(),
+    };
+    let mut bus = Bus::new(bus::Mode::Strict);
+    bus.register(0x5000, 4, Box::new(ResetAtDeadline(false)))
+        .unwrap();
+    let mut board = graph
+        .build(
+            Options::new(RunEngine::Unicorn).with_translation_cache_size_bytes(1024 * 1024),
+            bus,
+            None,
+        )
+        .unwrap();
+    let cpu = board.cpu(0).unwrap();
+    cpu.write_memory(0, &0x3000u32.to_le_bytes()).unwrap();
+    cpu.write_memory(4, &0x1001u32.to_le_bytes()).unwrap();
+    let code = [
+        0x4e, 0xf2, 0x14, 0x00, 0xce, 0xf2, 0x00, 0x00, 0x63, 0x21, 0x01, 0x60, 0x4e, 0xf2, 0x10,
+        0x00, 0xce, 0xf2, 0x00, 0x00, 0x07, 0x21, 0x01, 0x60, 0xfe, 0xe7,
+    ];
+    cpu.write_memory(0x1000, &code).unwrap();
+    board.run_until(15, 100).unwrap();
+    assert!(board.instruction_counts()[0] >= 10);
+    let state = board.state();
+    assert!(
+        state["timeline"]["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|event| event[2] == "processor-deadline")
+    );
+    board.run_until(120, 100).unwrap();
+    assert!(
+        !board.state()["timeline"]["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|event| event[2] == "processor-deadline")
+    );
+}
+
 fn per_core_irq_board() -> (Board, Arc<Mutex<Vec<u64>>>) {
     per_core_irq_board_with_backend(false)
 }
 fn per_core_irq_board_with_backend(counted: bool) -> (Board, Arc<Mutex<Vec<u64>>>) {
-    use fujimod_emulator_devices::exr2::irq::{Arbitration, Inputs, InterruptController, Options, Wiring};
+    use fujimod_emulator_devices::exr2::irq::{
+        Arbitration, Inputs, InterruptController, Options, Wiring,
+    };
     struct Setup;
     impl Host for Setup {
         fn now(&self) -> u64 {
@@ -627,6 +727,7 @@ fn per_core_irq_board_with_backend(counted: bool) -> (Board, Arc<Mutex<Vec<u64>>
                 rprofile: Some(Default::default()),
                 mprofile: None,
                 released: true,
+                parked_until_sgi: false,
                 registers: vec![
                     (Register::Pc, 0x1000 + core * 0x1000),
                     (Register::Pstate, 0x53),
@@ -987,10 +1088,9 @@ fn external_device_inputs_preserve_time_and_keep_effects_due_after_refusal() {
     assert_eq!(saved.due, None);
     assert_eq!(board.instruction_counts(), vec![1]);
     let irq = board
-        .inspect_device::<fujimod_emulator_devices::exr2::irq::InterruptController, _>(
-            1,
-            |irq| Ok(irq.save()),
-        )
+        .inspect_device::<fujimod_emulator_devices::exr2::irq::InterruptController, _>(1, |irq| {
+            Ok(irq.save())
+        })
         .unwrap();
     assert_ne!(
         irq["registers"]["pending"][0].as_u64().unwrap() & (1 << 17),
@@ -1068,19 +1168,31 @@ fn generation_publications_stop_at_the_same_instruction_without_serializing() {
         probe.lock().unwrap().publication = generation;
         board.run_for_instructions(2, 100).unwrap();
         probe.lock().unwrap().publication_saves = 0;
-        board.continuation_begin(vec![], [0].into(), vec![]).unwrap();
+        board
+            .continuation_begin(vec![], [0].into(), vec![])
+            .unwrap();
         board.run_until(20, 100).unwrap();
         assert!(board.continuation_end().unwrap());
         assert_eq!(board.instruction_counts(), vec![3]);
-        assert_eq!(probe.lock().unwrap().publication_saves == 0, generation.is_some());
-        board.write_memory(0, 0x10010, &0xe320f003u32.to_le_bytes()).unwrap();
+        assert_eq!(
+            probe.lock().unwrap().publication_saves == 0,
+            generation.is_some()
+        );
+        board
+            .write_memory(0, 0x10010, &0xe320f003u32.to_le_bytes())
+            .unwrap();
         board.write_register(0, Register::Pc, 0x10010).unwrap();
         probe.lock().unwrap().publication_saves = 0;
-        board.continuation_begin(vec![], [0].into(), vec![]).unwrap();
+        board
+            .continuation_begin(vec![], [0].into(), vec![])
+            .unwrap();
         board.run_until(20, 100).unwrap();
         assert!(board.continuation_end().unwrap());
         assert_eq!(board.instruction_counts(), vec![4]);
-        assert_eq!(probe.lock().unwrap().publication_saves == 0, generation.is_some());
+        assert_eq!(
+            probe.lock().unwrap().publication_saves == 0,
+            generation.is_some()
+        );
         assert_eq!(board.state()["timeline"]["now"], 7);
     }
 }

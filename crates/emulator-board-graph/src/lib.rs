@@ -18,6 +18,9 @@ use std::collections::{BTreeMap, BTreeSet};
 pub struct ProcessorStart {
     pub processor_id: String,
     pub released: bool,
+    /// A released secondary that waits in WFI at its start state until a GIC SGI is
+    /// pending for it (assumed boot-ROM wait); false for every other start.
+    pub parked_until_sgi: bool,
     pub registers: Vec<(Register, u64)>,
 }
 
@@ -111,6 +114,7 @@ fn build_processor(
     model: ProcessorModel,
     registers: &[(Register, u64)],
     released: bool,
+    parked_until_sgi: bool,
     mprofile: Option<fujimod_emulator::board::mprofile::Config>,
     rprofile: Option<&fujimod_catalog::reference::RProfileState>,
     architecture: ProcessorArchitecture,
@@ -158,6 +162,7 @@ fn build_processor(
         model,
         registers: registers.to_vec(),
         released,
+        parked_until_sgi,
         mprofile,
         rprofile,
     })
@@ -241,7 +246,8 @@ pub fn assemble(
 }
 
 /// Construct the checked catalog memory/peripheral graph with caller-owned
-/// processor reset state. Missing companion state remains held in reset.
+/// processor reset state. A processor's declared state supplies what the
+/// caller leaves out; a core with neither is refused.
 pub fn assemble_with_starts(
     selection: &ResolvedSelection,
     dram_address_space_limit_bytes: u64,
@@ -258,10 +264,6 @@ pub fn assemble_with_starts(
         return Err("resolved body and SoC identities differ".into());
     }
     let cores = core_index(soc)?;
-    let companion = soc
-        .hardware
-        .as_ref()
-        .and_then(|hardware| hardware.companion.as_ref());
     let mut start_by_id = BTreeMap::new();
     for start in starts {
         if start_by_id
@@ -299,30 +301,28 @@ pub fn assemble_with_starts(
                     .collect::<Vec<_>>()
             };
             let mprofile = if processor.model == ProcessorModel::CortexM4 {
-                let companion = companion
-                    .filter(|companion| companion.processor_id == processor.id)
-                    .ok_or_else(|| {
-                        format!(
-                            "SoC {} has no companion facts for core {}",
-                            soc.id, processor.id
-                        )
-                    })?;
+                let profile = processor.mprofile.as_ref().ok_or_else(|| {
+                    format!(
+                        "SoC {} has no M-profile state for core {}",
+                        soc.id, processor.id
+                    )
+                })?;
+                let clock_id = processor.clock_id.as_ref().ok_or_else(|| {
+                    format!("SoC {} has no clock for processor {}", soc.id, processor.id)
+                })?;
                 let clock_hz = soc
                     .clocks
                     .iter()
-                    .find(|clock| clock.id == companion.clock_id)
+                    .find(|clock| clock.id == *clock_id)
                     .and_then(|clock| clock.frequency_hz)
                     .ok_or_else(|| {
-                        format!(
-                            "SoC {} has no frequency for companion clock {}",
-                            soc.id, companion.clock_id
-                        )
+                        format!("SoC {} has no frequency for clock {clock_id}", soc.id)
                     })?;
                 Some(fujimod_emulator::board::mprofile::Config {
                     clock_hz,
                     board_ticks_per_second: board_ticks_per_second
-                        .ok_or("M-profile companion requires a run timebase")?,
-                    vector_base: u32::try_from(companion.vector_base)
+                        .ok_or("M-profile processor requires a run timebase")?,
+                    vector_base: u32::try_from(profile.vector_base)
                         .map_err(|_| "M-profile vector base exceeds 32 bits")?,
                 })
             } else {
@@ -334,17 +334,13 @@ pub fn assemble_with_starts(
                 start
                     .map(|state| state.released)
                     .or(processor.released)
-                    .or_else(|| {
-                        companion
-                            .is_some_and(|companion| companion.processor_id == processor.id)
-                            .then_some(false)
-                    })
                     .ok_or_else(|| {
                         format!(
                             "SoC {} does not declare the reset-release state for core {}",
                             soc.id, processor.id
                         )
                     })?,
+                start.is_some_and(|state| state.parked_until_sgi),
                 mprofile,
                 processor.rprofile.as_ref(),
                 soc.architecture.clone(),
@@ -442,57 +438,46 @@ pub fn assemble_with_starts(
             })
         })
         .collect::<Result<_, _>>()?;
-    let peripherals = soc
-        .peripherals
-        .iter()
-        .map(|mapping| {
-            let core = *cores
-                .get(mapping.core.as_str())
-                .ok_or_else(|| format!("peripheral mapping names absent core {}", mapping.core))?;
-            let block = soc
-                .blocks
-                .iter()
-                .find(|block| block.id == mapping.block_id)
-                .ok_or_else(|| {
-                    format!("peripheral mapping names absent block {}", mapping.block_id)
-                })?;
-            let offset = mapping.offset.unwrap_or(0);
+    let mut peripherals = Vec::new();
+    for block in &soc.blocks {
+        for view in &block.views {
+            let core = *cores.get(view.core.as_str()).ok_or_else(|| {
+                format!("block {} view names absent core {}", block.id, view.core)
+            })?;
+            let offset = view.offset.unwrap_or(0);
             if offset >= block.size {
-                return Err(format!(
-                    "peripheral mapping offset exceeds block {}",
-                    block.id
-                ));
+                return Err(format!("block {} view offset exceeds the block", block.id));
             }
-            Ok(factory::Peripheral {
+            peripherals.push(factory::Peripheral {
                 core,
-                address: mapping.address,
+                address: view.address,
                 physical: block
                     .base
                     .checked_add(offset)
-                    .ok_or("peripheral physical address overflows")?,
-                size: usize::try_from(block.size - offset).map_err(|_| {
-                    format!("peripheral block {} exceeds host address space", block.id)
-                })?,
-            })
-        })
-        .collect::<Result<_, String>>()?;
+                    .ok_or("block view physical address overflows")?,
+                size: usize::try_from(block.size - offset)
+                    .map_err(|_| format!("block {} exceeds host address space", block.id))?,
+            });
+        }
+    }
     let (numerator, denominator) = (rate.numerator, rate.denominator);
-    let mut peripherals: Vec<factory::Peripheral> = peripherals;
-    if let Some(drain) = body
+    if let Some(drains) = body
         .hardware
         .as_ref()
-        .and_then(|hardware| hardware.bus_drain.as_ref())
+        .map(|hardware| hardware.bus_drain.as_slice())
     {
-        for id in &drain.processor_ids {
-            let core = *cores
-                .get(id.as_str())
-                .ok_or_else(|| format!("bus drain names absent core {id}"))?;
-            peripherals.push(factory::Peripheral {
-                core,
-                address: drain.address,
-                physical: drain.address,
-                size: 4,
-            });
+        for drain in drains {
+            for id in &drain.processor_ids {
+                let core = *cores
+                    .get(id.as_str())
+                    .ok_or_else(|| format!("bus drain names absent core {id}"))?;
+                peripherals.push(factory::Peripheral {
+                    core,
+                    address: drain.address,
+                    physical: drain.address,
+                    size: 4,
+                });
+            }
         }
     }
     let peripherals = peripheral_pages(&processors, peripherals)?;
@@ -664,6 +649,7 @@ mod tests {
             model,
             registers: vec![],
             released: true,
+            parked_until_sgi: false,
             mprofile: None,
             rprofile: None,
         };
@@ -735,6 +721,7 @@ mod tests {
             model: ProcessorModel::CortexR5f,
             released: Some(true),
             registers: vec![],
+            clock_id: None,
             mprofile: None,
             rprofile: Some(RProfileState {
                 cp14_identity: 0,
@@ -748,6 +735,8 @@ mod tests {
                 },
                 data_cache: None,
             }),
+            aprofile: None,
+            evidence: vec![],
         }
     }
 
@@ -764,9 +753,10 @@ mod tests {
                 base: 0x2000_0000,
                 size: RegionSize::Bytes { bytes: 0x2000 },
                 kind: MemoryKind::Dram,
+                power_on_ram_fill: None,
+                consumers: vec![],
             }],
             blocks: vec![],
-            interrupts: vec![],
             clocks: vec![],
             hardware: None,
             mappings: vec![
@@ -817,7 +807,6 @@ mod tests {
                     },
                 }],
             }],
-            peripherals: vec![],
             reset: SocReset {
                 release: None,
                 coprocessor_writes: vec![],
@@ -829,6 +818,7 @@ mod tests {
             id: "test-body".into(),
             soc_id: "test-soc".into(),
             dram_bytes: Some(0x2000),
+            power_on_ram_fill: None,
             hardware: None,
             ram_regions: vec![],
             nand: None,
@@ -841,6 +831,7 @@ mod tests {
             control_bus_chips: vec![],
             connections: vec![],
             parts: vec![],
+            absent_blocks: vec![],
             wiring: vec![],
         };
         let selection = ResolvedSelection {
@@ -857,6 +848,7 @@ mod tests {
                 installation: None,
                 generated_facts: None,
                 layouts: None,
+                reset_release: None,
             },
             parts: vec![],
             physical_controls: None,
@@ -944,11 +936,17 @@ mod tests {
                 .map(|processor| ProcessorStart {
                     processor_id: processor.id.clone(),
                     released: processor.id == "core0",
+                    parked_until_sgi: false,
                     registers: vec![],
                 })
                 .collect();
-            let graph = assemble_with_starts(&selection, limit, rate, Some(1_000_000_000), &starts).unwrap();
-            let other = if drain == 0x6800_0000 { 0x6000_0000 } else { 0x6800_0000 };
+            let graph = assemble_with_starts(&selection, limit, rate, Some(1_000_000_000), &starts)
+                .unwrap();
+            let other = if drain == 0x6800_0000 {
+                0x6000_0000
+            } else {
+                0x6800_0000
+            };
             let cores = |address: u64| {
                 graph
                     .peripherals
@@ -973,7 +971,7 @@ mod tests {
             .as_mut()
             .unwrap()
             .bus_drain
-            .as_mut()
+            .first_mut()
             .unwrap()
             .processor_ids = vec!["core9".into()];
         let rate = RunInstructionRate {
@@ -987,12 +985,14 @@ mod tests {
             .map(|processor| ProcessorStart {
                 processor_id: processor.id.clone(),
                 released: false,
+                parked_until_sgi: false,
                 registers: vec![],
             })
             .collect();
-        let error = assemble_with_starts(&selection, 0x4000_0000, rate, Some(1_000_000_000), &starts)
-            .err()
-            .unwrap();
+        let error =
+            assemble_with_starts(&selection, 0x4000_0000, rate, Some(1_000_000_000), &starts)
+                .err()
+                .unwrap();
         assert!(error.contains("core9"), "{error}");
     }
 }

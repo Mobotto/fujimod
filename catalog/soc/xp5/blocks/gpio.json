@@ -1,0 +1,38 @@
+{
+  "$schema": "https://fujimod.com/schemas/soc-block.schema.json",
+  "schema": 1,
+  "id": "gpio",
+  "base": 4287655936,
+  "size": 4096,
+  "kind": "gpio",
+  "interrupts": [
+    {
+      "output": "port0-pin0",
+      "line": 116
+    },
+    {
+      "output": "port0-pin1",
+      "line": 117
+    },
+    {
+      "output": "port0-pin4",
+      "line": 27,
+      "core": "core4"
+    }
+  ],
+  "device": {
+    "model": "xp5_gpio",
+    "pad_model": "data-latch",
+    "basis": "GPIO controller Input pads read their data latch while it is set (the X-H2S companion START configures pad 0.4 and the peer-ready status depends on it). Pins 0.0 and 0.1 raise INTIDs 116 and 117 (records 1 and 2 of the X-E5 1.12 table at 0x01a62c58); pin 0.4 raises companion NVIC line 27 (X-H2S companion handler 0x18d50)."
+  },
+  "evidence": [
+    {
+      "kind": "located",
+      "firmware_ids": [
+        "x100vi-131",
+        "xe5-112",
+        "xt5-431"
+      ]
+    }
+  ]
+}

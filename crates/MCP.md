@@ -34,12 +34,12 @@ The same control and observation tools work on a physical camera over USB.
 
 ## Crates
 
-| Crate | Directory | Purpose |
-|---|---|---|
-| `fujimod-mcp-core` | `crates/mcp-core` | The module trait, the adapter for `rmcp` tool macros, tool-name rules and the hub. No camera dependencies. |
-| `fujimod-mcp-camera` | `crates/mcp-camera` | The camera module: tools over `fujimod-emulator-boot` and the emulator session. |
-| `fujimod-mcp` | `crates/mcp` | The hub binary: selects modules, serves stdio. |
-| `fujimod-mcp-ghidra` | `crates/mcp-ghidra` | Later: the GhidraMCP proxy module. |
+| Crate                | Directory           | Purpose                                                                                                    |
+| -------------------- | ------------------- | ---------------------------------------------------------------------------------------------------------- |
+| `fujimod-mcp-core`   | `crates/mcp-core`   | The module trait, the adapter for `rmcp` tool macros, tool-name rules and the hub. No camera dependencies. |
+| `fujimod-mcp-camera` | `crates/mcp-camera` | The camera module: tools over `fujimod-emulator-camera`, `fujimod-emulator-boot` and the emulator session. |
+| `fujimod-mcp`        | `crates/mcp`        | The hub binary: selects modules, serves stdio.                                                             |
+| `fujimod-mcp-ghidra` | `crates/mcp-ghidra` | Later: the GhidraMCP proxy module.                                                                         |
 
 One crate per module follows [the emulator crate layout](emulator/CRATES.md):
 an edit to one module rebuilds that module and the binary.
@@ -136,30 +136,31 @@ used.
 
 "USB" says whether the primitive can work on a physical camera.
 
-| Group | Tool | Does | Status | USB |
-|---|---|---|---|---|
-| Cameras | `camera_open` | Boot a run configuration (ROM or SD boot) or restore a checkpoint file | implemented | planned |
-| | `camera_list` | Open cameras and how each was opened | implemented | yes |
-| | `camera_close` | Release the camera | implemented | yes |
-| | `camera_checkpoint` | Save the whole machine under a name, optionally to a file | implemented | no |
-| | `camera_restore` | Return to a named checkpoint or a checkpoint file | implemented | no |
-| | `camera_fork` | Open a second camera from a checkpoint | planned | no |
-| Time | `camera_run` | Advance guest seconds, or until REC | implemented | waits only |
-| Inputs | `camera_controls` | Control ids, kinds and positions `camera_press` and `camera_turn` accept | implemented | yes |
-| | `camera_press` | Press and release a control, confirmed by the firmware, settle, return state and screen | implemented | yes |
-| | `camera_turn` | Turn a rotary control by detents | implemented | yes |
-| | `camera_touch`, positions | Touch the screen; move a dial or switch to a position | planned | yes |
-| | `camera_set_input` | Drive a hardware input level (GPIO, ADC, SD card) | planned | no |
-| Observe | `camera_screen` | The current screen and state | implemented | yes |
-| | `camera_state` | Boot and UI state words, guest time, instructions | implemented | yes |
-| | `camera_read_memory` | Physical memory as a hex dump or file | implemented | yes |
-| | `camera_read_registers` | CPU registers of a stopped core | planned | no |
-| | `camera_devices` | Device state: GPIO, serial, HDMI, SD card, scanout | planned | no |
-| Probes | `camera_profile_start`, `camera_profile_collect`, `camera_profile_show` | Instructions executed per basic block | implemented | no |
-| | `camera_profile_diff` | Blocks whose instructions changed most between two profiles | implemented | no |
-| | memory access, calls, PC trace, bus traffic | The board's other bounded observations | planned | no |
-| Mutate | `camera_write_memory`, `camera_write_registers` | Write bytes (including code) or registers | planned | to be decided |
-| Helpers | symbol names | Resolve addresses in results to names | planned | n/a |
+| Group   | Tool                                                                    | Does                                                                                                               | Status      | USB           |
+| ------- | ----------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ | ----------- | ------------- |
+| Cameras | `camera_open`                                                           | Open a firmware with a boot from [CAMERAS.md](CAMERAS.md), or restore a checkpoint file                            | implemented | planned       |
+|         | `camera_list`                                                           | Open cameras and how each was opened                                                                               | implemented | yes           |
+|         | `camera_close`                                                          | Release the camera                                                                                                 | implemented | yes           |
+|         | `camera_checkpoint`                                                     | Save the whole machine under a name, optionally to a file                                                          | implemented | no            |
+|         | `camera_restore`                                                        | Return to a named checkpoint or a checkpoint file                                                                  | implemented | no            |
+|         | `camera_fork`                                                           | Open a second camera from a checkpoint                                                                             | planned     | no            |
+| Time    | `camera_run`                                                            | Advance guest seconds, or until REC                                                                                | implemented | waits only    |
+| Inputs  | `camera_controls`                                                       | Control ids, kinds and positions `camera_press`, `camera_turn` and `camera_set` accept                             | implemented | yes           |
+|         | `camera_press`                                                          | Press and release a control, confirmed by the firmware, settle, return state and screen                            | implemented | yes           |
+|         | `camera_turn`                                                           | Turn a rotary control by detents                                                                                   | implemented | yes           |
+|         | `camera_set`                                                            | Move a dial, switch, ring or lever to a named position, confirmed by the firmware, settle, return state and screen | implemented | yes           |
+|         | `camera_touch`                                                          | Touch the screen                                                                                                   | planned     | yes           |
+|         | `camera_set_input`                                                      | Drive a hardware input level (GPIO, ADC, SD card)                                                                  | planned     | no            |
+| Observe | `camera_screen`                                                         | The current screen and state                                                                                       | implemented | yes           |
+|         | `camera_state`                                                          | Boot and UI state words, guest time, instructions                                                                  | implemented | yes           |
+|         | `camera_read_memory`                                                    | Physical memory as a hex dump or file                                                                              | implemented | yes           |
+|         | `camera_read_registers`                                                 | CPU registers of a stopped core                                                                                    | planned     | no            |
+|         | `camera_devices`                                                        | Device state: GPIO, serial, HDMI, SD card, scanout                                                                 | planned     | no            |
+| Probes  | `camera_profile_start`, `camera_profile_collect`, `camera_profile_show` | Instructions executed per basic block                                                                              | implemented | no            |
+|         | `camera_profile_diff`                                                   | Blocks whose instructions changed most between two profiles                                                        | implemented | no            |
+|         | memory access, calls, PC trace, bus traffic                             | The board's other bounded observations                                                                             | planned     | no            |
+| Mutate  | `camera_write_memory`, `camera_write_registers`                         | Write bytes (including code) or registers                                                                          | planned     | to be decided |
+| Helpers | symbol names                                                            | Resolve addresses in results to names                                                                              | planned     | n/a           |
 
 Planned `camera_run` conditions beyond time and REC: frame completed, memory
 range changed, address reached, input accepted, UI ready.
@@ -177,10 +178,11 @@ the same inputs (`fujimod_emulator_boot::load_snapshot`). Import refuses
 unless the receiving session's definition, firmware images, execution,
 devices and scene all match.
 
-`camera_open` from a file hides that step. It reads the definition from the
-snapshot header, builds the unexecuted board that definition names, then
-imports and restores the snapshot. The caller supplies the firmware files
-the header identifies, or a directory to find them in by hash.
+`camera_open` from a file hides that step. It asks the builder for the
+unexecuted board from the same firmware, boot, SD card and execution
+policy (`open_unbooted`), then imports and restores the snapshot. The
+builder's firmware library and resolved configuration are what make the
+snapshot's definition, firmware images, devices and scene match.
 
 Measured on X70 1.10 with the release `fujimod-emulator` CLI, on a 4-core
 cloud machine with Mesa's software Vulkan driver:
@@ -195,28 +197,37 @@ cloud machine with Mesa's software Vulkan driver:
 - A snapshot taken with SD card files attached restored into a board built
   with the same SD card files and continued running.
 
-### SD boot
+### Opening cameras
 
-The `fujimod-emulator` CLI SD boots a FujiMod SD card today, although the
-X70 boot refuses a configuration whose start is `sd_card`
-(`emulator-boot/src/lib.rs`). A ROM-start run expresses the same boot:
+`camera_open` calls the shared builder in
+[`fujimod-emulator-camera`](emulator-camera/src/lib.rs) with a catalog
+firmware identity and one of its boots:
 
-```sh
-fujimod-emulator boot --configuration x70-110-rec \
-  --overlay x70-110-browser-camera \
-  --update FPUPDATE.DAT --boot-rom bootrom.bin --camera DIR \
-  --card-file FFBOOT.BIN=PATH --card-file FFSYS.BIN=PATH ... \
-  --gpio 0:10=0,0:11=0 \
-  --keys 't=0.3:-controls-gpio-0-10;t=0.3:-controls-gpio-0-11'
-```
+- `firmware`: the catalog release, such as `x70-110`.
+- `boot`: `stock`, `sd-card` or `autostart`. An `sd-card` boot holds
+  the body's `boot.sd` controls through the session contact driver from
+  power-on and releases them at REC; an `autostart` holds nothing and
+  drives the card's AUTOMATIC boot installer into internal flash once.
+- `sd_card`: the directory for the virtual SD card. An `sd-card` or
+  `autostart` without it downloads the current release card into the state
+  directory for the
+  firmware; for `stock` its files are added to the otherwise empty card.
+- `execution_policy`: `exact` (the default) or `interactive`.
+- `boot_cache`: restore a saved boot with the same inputs instead of
+  booting, and save this boot; the default. `false` boots from scratch and
+  saves nothing.
+- `name`: the camera id later calls use.
 
-The overlay adds the SD host and its virtual SD card. GPIO 0:10 and 0:11
-are the two buttons held from power-on to select SD boot; the key script
-releases them 0.3 s into the run. With a FujiMod 0.0.2 SD card this reached
-REC after 718 million guest instructions in 2.9 s of wall time; eight guest
-seconds later the FujiMod welcome sheet was on screen.
-
-`camera_open` uses this path.
+The FujiMod layer reads the firmware's source record under the directory named
+by `FUJIMOD_FIRMWARE_LIBRARY`, or the current directory when it is unset.
+Records live at `firmware/<model>/<version>/firmware.json`, and their update
+and boot ROM paths are relative to that root. A zstd frame is decoded in
+memory by its magic number. The layer keeps downloads, autostart flash and the
+boot cache under `FUJIMOD_STATE_DIR` (default `/tmp/fujimod`), and resolves
+the firmware's registered run configuration, and owns the boot holds, card
+media and control connection. Callers never name a configuration,
+overlays, update files, boot ROMs, NAND images, GPIO levels or key
+scripts.
 
 ### Rules
 

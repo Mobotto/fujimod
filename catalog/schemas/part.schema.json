@@ -1,5 +1,29 @@
 {
   "$defs": {
+    "ContactCamPosition": {
+      "additionalProperties": false,
+      "description": "A contact cam position along motor run time and its contact states.",
+      "properties": {
+        "contacts": {
+          "description": "Resulting contact states.",
+          "items": {
+            "type": "boolean"
+          },
+          "type": "array"
+        },
+        "run_ticks": {
+          "description": "Motor run time at which these contact states begin.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "run_ticks",
+        "contacts"
+      ],
+      "type": "object"
+    },
     "ContactPosition": {
       "additionalProperties": false,
       "description": "A pin drive position and its resulting contact states.",
@@ -40,6 +64,100 @@
         {
           "const": "tilting",
           "description": "Panel that can tilt relative to the body.",
+          "type": "string"
+        }
+      ]
+    },
+    "Evidence": {
+      "additionalProperties": false,
+      "description": "Typed evidence for one catalog fact.",
+      "properties": {
+        "addresses": {
+          "description": "Code or data addresses the fact rests on.",
+          "items": {
+            "$ref": "#/$defs/EvidenceAddress"
+          },
+          "type": "array"
+        },
+        "firmware_ids": {
+          "description": "Firmware identities the fact rests on.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "kind": {
+          "$ref": "#/$defs/EvidenceKind",
+          "description": "How the fact was established."
+        }
+      },
+      "required": [
+        "kind"
+      ],
+      "type": "object"
+    },
+    "EvidenceAddress": {
+      "additionalProperties": false,
+      "description": "One firmware address a fact rests on.",
+      "properties": {
+        "address": {
+          "description": "Address within that firmware.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "firmware_id": {
+          "description": "Firmware identity holding the address.",
+          "type": "string"
+        },
+        "space": {
+          "$ref": "#/$defs/EvidenceSpace",
+          "description": "Whether the address selects code or data."
+        }
+      },
+      "required": [
+        "firmware_id",
+        "address",
+        "space"
+      ],
+      "type": "object"
+    },
+    "EvidenceKind": {
+      "description": "How a catalog fact was established.",
+      "oneOf": [
+        {
+          "const": "measured",
+          "description": "Read on a camera.",
+          "type": "string"
+        },
+        {
+          "const": "located",
+          "description": "Found in firmware code or tables.",
+          "type": "string"
+        },
+        {
+          "const": "inferred",
+          "description": "Deduced from the behavior of other facts.",
+          "type": "string"
+        },
+        {
+          "const": "stand-in",
+          "description": "A declared input with no known hardware value.",
+          "type": "string"
+        }
+      ]
+    },
+    "EvidenceSpace": {
+      "description": "The kind of address a fact rests on.",
+      "oneOf": [
+        {
+          "const": "code",
+          "description": "An instruction address.",
+          "type": "string"
+        },
+        {
+          "const": "data",
+          "description": "A data address.",
           "type": "string"
         }
       ]
@@ -190,7 +308,6 @@
               "type": "null"
             }
           ],
-          "default": null,
           "description": "Optional home-switch pin and threshold."
         },
         "initial_position": {
@@ -296,6 +413,44 @@
           "type": "string"
         }
       ]
+    },
+    "NorSampling": {
+      "additionalProperties": false,
+      "description": "Sample-point window and miss byte of a serial NOR read state.",
+      "properties": {
+        "evidence": {
+          "$ref": "#/$defs/Evidence",
+          "description": "How the window was established."
+        },
+        "miss_byte": {
+          "description": "Byte the array returns for a sampled miss.",
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "sample_first": {
+          "description": "Lowest sample index that captures data.",
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "sample_last": {
+          "description": "Highest sample index that captures data.",
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "sample_first",
+        "sample_last",
+        "miss_byte",
+        "evidence"
+      ],
+      "type": "object"
     },
     "PartAssemblyEdge": {
       "description": "Electrical transition recognized by an interrupt route.",
@@ -744,9 +899,6 @@
           "description": "Zoom motor pulse and home routes."
         }
       },
-      "required": [
-        "limits"
-      ],
       "type": "object"
     },
     "PartEncoder": {
@@ -817,7 +969,6 @@
                   "type": "null"
                 }
               ],
-              "default": null,
               "description": "Optional physical encoder input."
             },
             "kind": {
@@ -871,7 +1022,6 @@
                   "type": "null"
                 }
               ],
-              "default": null,
               "description": "Optional zoom mechanism."
             }
           },
@@ -960,7 +1110,6 @@
               "description": "Register address range used by the endpoint."
             },
             "status_register": {
-              "default": null,
               "description": "Status register exposed by the endpoint, when present.",
               "format": "uint32",
               "minimum": 0,
@@ -1120,7 +1269,6 @@
           "description": "A display panel endpoint.",
           "properties": {
             "height": {
-              "default": null,
               "description": "Display raster height in pixels.",
               "format": "uint32",
               "minimum": 0,
@@ -1142,7 +1290,6 @@
                   "type": "null"
                 }
               ],
-              "default": null,
               "description": "Display orientation relative to the body."
             },
             "serial": {
@@ -1156,7 +1303,6 @@
               "type": "integer"
             },
             "width": {
-              "default": null,
               "description": "Display raster width in pixels.",
               "format": "uint32",
               "minimum": 0,
@@ -1189,6 +1335,69 @@
           "required": [
             "kind",
             "interface"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "A motor-driven contact cam with a release latch. The attachment's\ninitial position is its run time at reset.",
+          "properties": {
+            "hold_drives": {
+              "description": "Drive values that hold the cam still.",
+              "items": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "type": "array"
+            },
+            "kind": {
+              "const": "contact-cam",
+              "type": "string"
+            },
+            "latch_overrun_ticks": {
+              "description": "Run time past the latch tolerated before the drive stops.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "positions": {
+              "description": "Contact states along motor run time, ascending from 0; the last\nis the release latch.",
+              "items": {
+                "$ref": "#/$defs/ContactCamPosition"
+              },
+              "type": "array"
+            },
+            "release_drives": {
+              "description": "Hold drives under which a release input edge releases the latch.",
+              "items": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "type": "array"
+            },
+            "release_ticks": {
+              "description": "Release input edge to the return to run time 0.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "run_drive": {
+              "description": "Drive value that runs the motor.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "kind",
+            "run_drive",
+            "hold_drives",
+            "release_drives",
+            "positions",
+            "latch_overrun_ticks",
+            "release_ticks"
           ],
           "type": "object"
         }
@@ -1285,11 +1494,218 @@
         },
         {
           "additionalProperties": false,
+          "description": "Image sensor with a fast autofocus readout of known line length.",
+          "properties": {
+            "fast_readout": {
+              "description": "Value of sensor register 0x01 that selects the fast readout.",
+              "format": "uint8",
+              "maximum": 255,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "kind": {
+              "const": "timed-readout-sensor",
+              "type": "string"
+            },
+            "line_ns": {
+              "description": "Length of one line of that readout.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "kind",
+            "fast_readout",
+            "line_ns"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Full-duplex framed peer whose frame repeats the last command frame it received.",
+          "properties": {
+            "initial_frame": {
+              "description": "Frame the peer sends before its first command.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "kind": {
+              "const": "framed-command-peer",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "initial_frame"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Sensor-shift stage with a position sensor and voice-coil drive.",
+          "properties": {
+            "center": {
+              "description": "Raw sample of each axis at stage position zero.",
+              "items": {
+                "format": "uint16",
+                "maximum": 65535,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "maxItems": 3,
+              "minItems": 3,
+              "type": "array"
+            },
+            "drive_gain": {
+              "description": "Displacement (raw counts) per PWM count of drive, per axis.",
+              "items": {
+                "format": "int32",
+                "type": "integer"
+              },
+              "maxItems": 3,
+              "minItems": 3,
+              "type": "array"
+            },
+            "kind": {
+              "const": "stabilizer-stage",
+              "type": "string"
+            },
+            "lag_shift": {
+              "description": "First-order lag of the stage: position moves by (command - position) >> lag_shift.",
+              "format": "uint8",
+              "maximum": 255,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "latency_ns": {
+              "description": "Delay from the segment-end word to the latched capture.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "rest": {
+              "description": "Stage position of each axis at rest, in raw counts from center.",
+              "items": {
+                "format": "int32",
+                "type": "integer"
+              },
+              "maxItems": 3,
+              "minItems": 3,
+              "type": "array"
+            }
+          },
+          "required": [
+            "kind",
+            "latency_ns",
+            "center",
+            "rest",
+            "lag_shift",
+            "drive_gain"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Display panel programmed over a chip-selected serial port.",
+          "properties": {
+            "kind": {
+              "const": "display-panel-serial",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Interchangeable X-mount lens on a body's lens mount.",
+          "properties": {
+            "busy_us": {
+              "description": "From then until the lens releases ready high.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "kind": {
+              "const": "x-mount-lens",
+              "type": "string"
+            },
+            "operation_us": {
+              "description": "Shortest ready-low pulse for a focus or aperture request.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "preset": {
+              "description": "Emulated lens preset.",
+              "type": "string"
+            },
+            "sense_unpowered": {
+              "description": "Lens-type pattern the sense pads read before power.",
+              "items": {
+                "type": "boolean"
+              },
+              "maxItems": 3,
+              "minItems": 3,
+              "type": "array"
+            },
+            "startup_us": {
+              "description": "From both supplies high until the lens pulls ready low.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "kind",
+            "preset",
+            "sense_unpowered",
+            "startup_us",
+            "busy_us",
+            "operation_us"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
           "description": "Power-controller register protocol.",
           "properties": {
             "kind": {
               "const": "power-controller",
               "type": "string"
+            },
+            "port_detection": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/PowerPortDetection"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "USB port detection this controller answers, when located."
+            },
+            "registers": {
+              "description": "Registers this controller answers and what each carries.",
+              "items": {
+                "$ref": "#/$defs/PowerControllerRegister"
+              },
+              "type": "array"
+            },
+            "transport": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/PowerControllerTransport"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Transport the controller speaks, when located."
             }
           },
           "required": [
@@ -1331,6 +1747,122 @@
           "properties": {
             "kind": {
               "const": "lsm6ds-configuration-registers",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Serial register file addressed by a command word, of unknown function.",
+          "properties": {
+            "bits": {
+              "description": "Word width, 8 or 16 bits.",
+              "format": "uint8",
+              "maximum": 255,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "data_words": {
+              "description": "Data words one transaction carries at most, when bounded.",
+              "format": "uint16",
+              "maximum": 65535,
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "kind": {
+              "const": "serial-command-registers",
+              "type": "string"
+            },
+            "miso_high": {
+              "description": "MISO level while the part is written.",
+              "type": "boolean"
+            },
+            "mode": {
+              "description": "Motorola SPI mode 0..3.",
+              "format": "uint8",
+              "maximum": 255,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "read_flag": {
+              "description": "Command bits that mark a read, when the command word encodes one.",
+              "format": "uint16",
+              "maximum": 65535,
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind",
+            "bits",
+            "mode",
+            "miso_high"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Serial device not yet identified: it accepts every frame and answers a fixed level.",
+          "properties": {
+            "kind": {
+              "const": "unidentified-serial-device",
+              "type": "string"
+            },
+            "miso_high": {
+              "description": "MISO level it answers.",
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "kind",
+            "miso_high"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Battery fuel gauge on a control bus.",
+          "properties": {
+            "kind": {
+              "const": "fuel-gauge",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "TMD2772 ambient-light and proximity sensor on a control bus.",
+          "properties": {
+            "kind": {
+              "const": "tmd2772-proximity",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Control-bus device of unknown function whose registers read back their last write.",
+          "properties": {
+            "kind": {
+              "const": "retained-registers",
               "type": "string"
             }
           },
@@ -1417,7 +1949,6 @@
           "description": "Serial NOR flash geometry and device identification, when declared.",
           "properties": {
             "erase_bytes": {
-              "default": null,
               "description": "Erase-unit capacity in bytes, when declared.",
               "format": "uint64",
               "minimum": 0,
@@ -1427,7 +1958,6 @@
               ]
             },
             "jedec_id": {
-              "default": null,
               "description": "JEDEC identification value, when supplied by the part definition.",
               "format": "uint32",
               "minimum": 0,
@@ -1441,7 +1971,6 @@
               "type": "string"
             },
             "page_bytes": {
-              "default": null,
               "description": "Program-page capacity in bytes, when declared.",
               "format": "uint64",
               "minimum": 0,
@@ -1449,6 +1978,17 @@
                 "integer",
                 "null"
               ]
+            },
+            "sampling": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/NorSampling"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Sample-point window and miss byte of the controller's read states, when declared."
             }
           },
           "required": [
@@ -1461,7 +2001,6 @@
           "description": "Serial NAND flash geometry and device identification, when declared.",
           "properties": {
             "jedec_id": {
-              "default": null,
               "description": "JEDEC identification value, when supplied by the part definition.",
               "format": "uint32",
               "minimum": 0,
@@ -1475,7 +2014,6 @@
               "type": "string"
             },
             "page_bytes": {
-              "default": null,
               "description": "Program-page capacity in bytes, when declared.",
               "format": "uint64",
               "minimum": 0,
@@ -1485,7 +2023,6 @@
               ]
             },
             "pages_per_block": {
-              "default": null,
               "description": "Pages per erase block, when declared.",
               "format": "uint64",
               "minimum": 0,
@@ -1495,7 +2032,6 @@
               ]
             },
             "spare_bytes": {
-              "default": null,
               "description": "Spare bytes per page, when declared.",
               "format": "uint64",
               "minimum": 0,
@@ -1511,6 +2047,224 @@
           "type": "object"
         }
       ]
+    },
+    "PowerControllerRegister": {
+      "additionalProperties": false,
+      "description": "One register range a power controller answers.",
+      "properties": {
+        "count": {
+          "description": "Consecutive register numbers this role covers.",
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "evidence": {
+          "$ref": "#/$defs/Evidence",
+          "description": "How the role was established."
+        },
+        "first": {
+          "description": "First register number this role covers.",
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "role": {
+          "$ref": "#/$defs/PowerControllerRole",
+          "description": "What the firmware reads or writes there."
+        }
+      },
+      "required": [
+        "first",
+        "role",
+        "evidence"
+      ],
+      "type": "object"
+    },
+    "PowerControllerRole": {
+      "description": "What a power-controller register carries.",
+      "oneOf": [
+        {
+          "const": "boot-reason",
+          "description": "Cold-boot reason the loader copies into its handoff block.",
+          "type": "string"
+        },
+        {
+          "const": "accessory-command",
+          "description": "Accessory command selector.",
+          "type": "string"
+        },
+        {
+          "const": "accessory-status",
+          "description": "Accessory status word.",
+          "type": "string"
+        },
+        {
+          "const": "battery-sample",
+          "description": "Battery monitor's raw sample.",
+          "type": "string"
+        },
+        {
+          "const": "rtc-control",
+          "description": "RTC control word.",
+          "type": "string"
+        },
+        {
+          "const": "rtc-seconds-low",
+          "description": "RTC seconds, low word.",
+          "type": "string"
+        },
+        {
+          "const": "rtc-seconds-high",
+          "description": "RTC seconds, high word.",
+          "type": "string"
+        },
+        {
+          "const": "rtc-stage-low",
+          "description": "RTC seconds staged for a clock load, low word.",
+          "type": "string"
+        },
+        {
+          "const": "rtc-stage-high",
+          "description": "RTC seconds staged for a clock load, high word.",
+          "type": "string"
+        },
+        {
+          "const": "settings-header",
+          "description": "One word of the stored settings header.",
+          "type": "string"
+        },
+        {
+          "const": "port-detection-request",
+          "description": "USB port-detection request.",
+          "type": "string"
+        },
+        {
+          "const": "port-detection-result",
+          "description": "USB port-detection result.",
+          "type": "string"
+        },
+        {
+          "const": "usb-power-status",
+          "description": "USB power status word.",
+          "type": "string"
+        }
+      ]
+    },
+    "PowerControllerTransport": {
+      "description": "How a power controller exchanges registers.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "One register selector per exchange over a 24-bit frame.",
+          "properties": {
+            "kind": {
+              "const": "direct-register",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Four 8-bit frames: register and write flag, two data bytes, checksum.",
+          "properties": {
+            "data_bytes": {
+              "description": "Data bytes in each frame, most significant first.",
+              "format": "uint8",
+              "maximum": 255,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "kind": {
+              "const": "checksum-power-spi",
+              "type": "string"
+            },
+            "register_mask": {
+              "description": "Bits of the first frame carrying the register number.",
+              "format": "uint8",
+              "maximum": 255,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "request_sum": {
+              "description": "Sum the four request bytes reach modulo 256.",
+              "format": "uint8",
+              "maximum": 255,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "write_mask": {
+              "description": "Bits of the first frame marking a write.",
+              "format": "uint8",
+              "maximum": 255,
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "kind",
+            "register_mask",
+            "write_mask",
+            "data_bytes",
+            "request_sum"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "PowerPortDetection": {
+      "additionalProperties": false,
+      "description": "USB port detection a power controller answers.",
+      "properties": {
+        "accept_mask": {
+          "description": "Bits of the result the firmware tests.",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "accept_value": {
+          "description": "Result the firmware accepts as a detected port.",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "request_register": {
+          "description": "Register receiving the request word.",
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "request_value": {
+          "description": "Word written to the request register.",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "result_register": {
+          "description": "Register returning the detection result.",
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "request_register",
+        "request_value",
+        "result_register",
+        "accept_mask",
+        "accept_value"
+      ],
+      "type": "object"
     },
     "PulseInterface": {
       "additionalProperties": false,
@@ -1816,7 +2570,6 @@
           "type": "array"
         },
         "pixel_clock_hz": {
-          "default": null,
           "description": "Sensor clock frequency in hertz when known.",
           "format": "uint64",
           "minimum": 0,

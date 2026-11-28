@@ -1,30 +1,48 @@
 //! SD card construction from explicit source identities and located recipes.
 #![forbid(unsafe_code)]
-pub mod image;
-pub mod green_led;
 pub mod early_led;
 mod exr;
-mod exr_loader;
 mod exr_firmware;
 mod exr_load_maps;
+mod exr_loader;
+pub mod green_led;
+pub mod image;
 pub mod rom_sd;
 pub use exr::Exr;
 mod exr2;
-pub use exr2::lamp::StartupLamp;
-pub use exr2::footer::LoaderFooter;
 pub use exr2::defaults::ConfigurationDefaults;
+pub use exr2::footer::LoaderFooter;
+pub use exr2::lamp::StartupLamp;
 pub use exr2::startup_reads::StartupReads;
-pub mod xpp;
+pub mod ram_patch;
 mod xp4;
 mod xp5;
+pub mod xpp;
 use image::{File, Packaging, Plan, Result, require};
 use serde::{Deserialize, Serialize};
 pub use xp4::{ColdStart, FileApi, SdCardRead, Setup, sd_card_fast_read::PackedStage};
+pub use xp5::handoff_result as xp5_handoff_result;
 pub use xp5::{
-    Board as SdBoard, CodeProof as Xp5CodeProof, Flash as Xp5Flash, Lamp as Xp5Lamp,
-    CheckedRedirect, Operation as SdOperation, RegisterWrite as Xp5RegisterWrite, Setup as Xp5Setup,
+    Board as SdBoard, CardLoader as Xp5CardLoader, CodeProof as Xp5CodeProof,
+    ExtensionAlignment as Xp5ExtensionAlignment, Flash as Xp5Flash,
+    HandoffRange as Xp5HandoffRange, HostVariant as SdHostVariant, Lamp as Xp5Lamp,
+    Operation as SdOperation, RegisterWrite as Xp5RegisterWrite, Setup as Xp5Setup,
     SourceProof as Xp5SourceProof,
 };
+
+/// Where an XP5 card startup's loader stops instead of running the image. Every stop but
+/// `Continue` needs the SD image.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[repr(u64)]
+pub enum StartupStop {
+    #[default]
+    Continue = 0,
+    AfterSetup = 1,
+    AfterCrc = 2,
+    AfterCardInit = 3,
+    AfterCardInitWithErrorBlink = 4,
+    AfterCrcWithErrorPackets = 5,
+}
 
 /// Optional diagnostics for XP5 startup construction. Zero preserves normal entry.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -42,22 +60,11 @@ pub struct StartupOptions {
     /// mismatch, a read error), wait this many seconds and continue the stock boot from the
     /// installed flash. `None` keeps the loader's halt on any failure.
     pub fallback_wait_seconds: Option<u32>,
-    /// XP5 only: a read-only startup. The loader streams `ffboot.bin` into DRAM at this address
-    /// and checks its length and CRC-32, writes nothing else outside SRAM, the SD host and the
-    /// lamp, and returns to the stock bootstrap, which starts from the installed flash as on a
-    /// normal boot (the file is read and never run). It excludes `internal_flash` and the
-    /// fallback.
-    pub read_only_destination: Option<u64>,
-    /// With `read_only_destination`: a checked redirect. The loader also proves, against the
-    /// installed flash, that the first raw section of the DRAM copy equals the flash's, and with
-    /// `CheckedRedirect::Apply` changes one word of the stock reset image in RAM 0 so that the
-    /// stock stage loads that section from the DRAM copy. `ffboot.bin` is then the unedited image
-    /// cut after that section. See `xp5::CheckedRedirect`.
-    pub checked_redirect: Option<CheckedRedirect>,
-    /// With `checked_redirect`: replace the stage's copy call by a stub that the loader writes into
-    /// dead padding of the stock reset image, and that checks the DRAM copy and the destination at
-    /// the moment of use and falls back to the flash copy (`xp5::package_copy_stub`).
-    pub copy_stub: bool,
+    /// XP5 card startup only: where the loader stops instead of running the image.
+    pub stop: StartupStop,
+    /// XP5 card startup only: the prelude also sets up and scans the installed flash, as stage
+    /// one does. The SD image and its CRC stay the same.
+    pub prepare_installed_flash: bool,
 }
 
 impl StartupOptions {
@@ -268,7 +275,14 @@ impl Recipe {
             Some(workspace),
             read,
         )?;
-        early_led::stage(self, source, &mut bytes, base, xp4::indicator_entry()?, ((api.workspace - setup.linked_sram_base) & !0xfff) as usize - 0x1000)?;
+        early_led::stage(
+            self,
+            source,
+            &mut bytes,
+            base,
+            xp4::indicator_entry()?,
+            ((api.workspace - setup.linked_sram_base) & !0xfff) as usize - 0x1000,
+        )?;
         let mut layout = xp4::layout(setup, api, base, read)?;
         layout["workspace"] = workspace.into();
         layout["file_api"] = serde_json::json!(api);
@@ -292,6 +306,14 @@ impl Recipe {
             "Stage one requires XP5",
         )?;
         require(
+            options.stop == StartupStop::Continue,
+            "Diagnostic stop requires an SD image",
+        )?;
+        require(
+            !options.prepare_installed_flash,
+            "Stage one already prepares installed flash",
+        )?;
+        require(
             source.len() == self.source_size,
             "Update size differs from recipe",
         )?;
@@ -307,6 +329,8 @@ impl Recipe {
             setup,
             None,
             options.hold_units()?,
+            StartupStop::Continue,
+            false,
         )
     }
     /// Boot files retain the stock updater and storage drivers. DAT is copied
@@ -395,16 +419,43 @@ impl Recipe {
         source: &[u8],
         options: StartupOptions,
     ) -> Result<Vec<File>> {
-        self.startup_inputs(source, options, None, None)
+        self.startup_inputs(source, options, None, None, None)
     }
     /// `build_startup_with_options` with `overlay` applied to the XP5 RAM image before it is
     /// packaged, so the loader's length and CRC checks cover it. With `internal_flash` the
     /// result is the boot files alone, as from `build_boot_files`.
     pub fn build_startup_with_overlay(
-        &self, source: &[u8], options: StartupOptions, overlay: &image::Overlay,
+        &self,
+        source: &[u8],
+        options: StartupOptions,
+        overlay: &image::Overlay,
     ) -> Result<Vec<File>> {
-        require(matches!(self.generation, Generation::Xp5), "RAM overlays require XP5")?;
-        let files = self.startup_inputs(source, options, None, Some(overlay))?;
+        require(
+            matches!(self.generation, Generation::Xp5),
+            "RAM overlays require XP5",
+        )?;
+        let files = self.startup_inputs(source, options, None, Some(overlay), None)?;
+        if options.internal_flash {
+            boot_files_only(files, &self.update_filename)
+        } else {
+            Ok(files)
+        }
+    }
+    /// `build_startup_with_options` with checked `patches` applied to the XP5 RAM image before
+    /// it is packaged, so the loader's length and CRC checks cover them. A payload past the
+    /// image's end grows it. With `internal_flash` the result is the boot files alone, as from
+    /// `build_boot_files`.
+    pub fn build_startup_with_ram_patches(
+        &self,
+        source: &[u8],
+        options: StartupOptions,
+        patches: &ram_patch::RamPatches,
+    ) -> Result<Vec<File>> {
+        require(
+            matches!(self.generation, Generation::Xp5),
+            "RAM patches require XP5",
+        )?;
+        let files = self.startup_inputs(source, options, None, None, Some(patches))?;
         if options.internal_flash {
             boot_files_only(files, &self.update_filename)
         } else {
@@ -421,10 +472,16 @@ impl Recipe {
     }
     /// Include the unit's retained storage data in a checked card startup.
     pub fn build_startup_with_storage(
-        &self, source: &[u8], storage: &[u8], options: StartupOptions,
+        &self,
+        source: &[u8],
+        storage: &[u8],
+        options: StartupOptions,
     ) -> Result<Vec<File>> {
-        require(matches!(self.generation, Generation::Xp5), "Card storage requires XP5")?;
-        self.startup_inputs(source, options, Some(storage), None)
+        require(
+            matches!(self.generation, Generation::Xp5),
+            "Card storage requires XP5",
+        )?;
+        self.startup_inputs(source, options, Some(storage), None, None)
     }
     /// Identifies the `FFSYS.BIN` that `build_ota_startup` writes, without the
     /// update: firmwares with the same value share one card's boot files.
@@ -465,20 +522,38 @@ impl Recipe {
     }
 
     fn startup_inputs(
-        &self, source: &[u8], options: StartupOptions, storage: Option<&[u8]>,
+        &self,
+        source: &[u8],
+        options: StartupOptions,
+        storage: Option<&[u8]>,
         overlay: Option<&image::Overlay>,
+        ram_patches: Option<&ram_patch::RamPatches>,
     ) -> Result<Vec<File>> {
         require(
             overlay.is_none() || matches!(self.generation, Generation::Xp5),
             "RAM overlays require XP5",
         )?;
         require(
-            overlay.is_none() || options.read_only_destination.is_none(),
-            "The read-only startup never runs its RAM image and takes no RAM overlay",
+            ram_patches.is_none_or(|patches| patches.is_empty())
+                || matches!(self.generation, Generation::Xp5),
+            "RAM patches require XP5",
         )?;
         require(
             options.hold_units()? == 0 || matches!(self.generation, Generation::Xp5),
             "Success hold requires XP5",
+        )?;
+        require(
+            options.stop == StartupStop::Continue || matches!(self.generation, Generation::Xp5),
+            "Diagnostic stop requires XP5",
+        )?;
+        require(
+            !options.prepare_installed_flash || matches!(self.generation, Generation::Xp5),
+            "Installed-flash preparation requires XP5",
+        )?;
+        require(
+            (options.stop == StartupStop::Continue && !options.prepare_installed_flash)
+                || !options.internal_flash,
+            "Diagnostic stops and installed-flash preparation require the XP5 card startup",
         )?;
         require(
             !options.internal_flash
@@ -488,22 +563,6 @@ impl Recipe {
         require(
             options.fallback_wait_seconds.is_none() || options.internal_flash,
             "The load-failure fallback requires an internal-flash startup",
-        )?;
-        require(
-            options.read_only_destination.is_none()
-                || (matches!(self.generation, Generation::Xp5)
-                    && storage.is_none()
-                    && !options.internal_flash
-                    && options.fallback_wait_seconds.is_none()),
-            "The read-only startup requires XP5 and takes no storage image, internal-flash build or fallback",
-        )?;
-        require(
-            options.checked_redirect.is_none() || options.read_only_destination.is_some(),
-            "The checked redirect requires the read-only startup",
-        )?;
-        require(
-            !options.copy_stub || options.checked_redirect.is_some(),
-            "The copy stub requires the checked redirect",
         )?;
         require(
             source.len() == self.source_size,
@@ -517,7 +576,6 @@ impl Recipe {
                 self.missing.join(", ")
             ))
         })?;
-        let mut redirect_checked = false;
         let mut files =
             match self.generation {
                 Generation::Exr | Generation::ExrPro => {
@@ -530,13 +588,7 @@ impl Recipe {
                     })?;
                     let mut ram = image::transform(&inverted, plan)?;
                     green_led::preserve_loader_green(self, source, &mut ram)?;
-                    let mut files = exr::package(
-                        api,
-                        header,
-                        &inverted,
-                        plan,
-                        ram,
-                    )?;
+                    let mut files = exr::package(api, header, &inverted, plan, ram)?;
                     early_led::stage(self, source, &mut files[1].bytes, 0, 0, 0xffff)?;
                     files
                 }
@@ -580,8 +632,14 @@ impl Recipe {
                         image::Error::Invalid("Missing Topaz filesystem ABI".into())
                     })?;
                     let mut files = xp4::package(self, source, &inverted, plan, cold, setup, api)?;
-                    early_led::stage(self, source, &mut files[0].bytes, api.load_address, xp4::indicator_entry()?,
-                        ((api.workspace - setup.linked_sram_base) & !0xfff) as usize - 0x1000)?;
+                    early_led::stage(
+                        self,
+                        source,
+                        &mut files[0].bytes,
+                        api.load_address,
+                        xp4::indicator_entry()?,
+                        ((api.workspace - setup.linked_sram_base) & !0xfff) as usize - 0x1000,
+                    )?;
                     files
                 }
                 Generation::Xp5 => {
@@ -594,43 +652,10 @@ impl Recipe {
                     if let Some(overlay) = overlay {
                         image::overlay(&mut ram, plan, overlay)?;
                     }
-                    if let (Some(destination), Some(mode)) =
-                        (options.read_only_destination, options.checked_redirect)
-                    {
-                        // The updater's proofs name code high in the RAM image, which the cut
-                        // file does not carry: check them on the whole image first.
-                        if let Some(contract) = &self.updater {
-                            contract.verify(&ram)?;
-                        }
-                        redirect_checked = true;
-                        if options.copy_stub {
-                            xp5::package_copy_stub(
-                                &inverted,
-                                setup,
-                                ram,
-                                options.hold_units()?,
-                                destination,
-                                mode,
-                            )?
-                        } else {
-                            xp5::package_checked_redirect(
-                                &inverted,
-                                setup,
-                                ram,
-                                options.hold_units()?,
-                                destination,
-                                mode,
-                            )?
-                        }
-                    } else if let Some(destination) = options.read_only_destination {
-                        xp5::package_read_only(
-                            &inverted,
-                            setup,
-                            ram,
-                            options.hold_units()?,
-                            destination,
-                        )?
-                    } else if options.internal_flash {
+                    if let Some(patches) = ram_patches {
+                        patches.apply(&mut ram)?;
+                    }
+                    if options.internal_flash {
                         xp5::package_internal_flash(
                             &inverted,
                             setup,
@@ -638,12 +663,23 @@ impl Recipe {
                             options.hold_units()?,
                             options.fallback_wait_seconds,
                         )?
+                    } else if setup.stock_selector.is_some() && storage.is_none() {
+                        // The recipe's own startup: the preloaded selector does not boot this body.
+                        xp5::package_stock_selector(
+                            &inverted,
+                            setup,
+                            ram,
+                            options.hold_units()?,
+                            options.stop,
+                        )?
                     } else {
                         xp5::package_with_storage(
                             &inverted,
                             setup,
                             Some(ram),
                             options.hold_units()?,
+                            options.stop,
+                            options.prepare_installed_flash,
                             storage,
                         )?
                     }
@@ -655,7 +691,7 @@ impl Recipe {
                 .any(|f| f.name.eq_ignore_ascii_case(&self.update_filename)),
             "DAT filename collides with boot files",
         )?;
-        if let Some(contract) = self.updater.as_ref().filter(|_| !redirect_checked) {
+        if let Some(contract) = &self.updater {
             let ram_filename = if matches!(self.generation, Generation::Exr | Generation::ExrPro) {
                 "ffuser.bin"
             } else {
@@ -733,9 +769,7 @@ pub fn availability(firmware_id: &str) -> Result<Availability> {
                     output_filenames.push("ffuser.bin".into());
                 }
             }
-            Generation::Xp4 => {
-                output_filenames.extend(["ffinit.bin".into(), "ffboot.bin".into()])
-            }
+            Generation::Xp4 => output_filenames.extend(["ffinit.bin".into(), "ffboot.bin".into()]),
             Generation::Xp5 => {
                 output_filenames.extend(["marble_init.bin".into(), "ffboot.bin".into()])
             }

@@ -4,19 +4,78 @@
   "id": "gfx50r",
   "soc_id": "xpp",
   "dram_bytes": 1073741824,
-  "nand": null,
-  "sensor": null,
-  "lens": null,
-  "display": null,
-  "microcontroller": null,
-  "power_control": null,
-  "card_slot": null,
-  "control_bus_chips": [],
+  "hardware": {
+    "profiles": {
+      "gfx50r-discovery": {
+        "block_overrides": [
+          {
+            "block_id": "display-output-1",
+            "device": {
+              "model": "display_output",
+              "set_bits": [],
+              "clear_bits": [],
+              "handshake_ticks": 16666,
+              "basis": "GFX 50R 3.11 display control bit-16 handshake polled by 0xcf6adc. A falling request completes after the declared frame period; the delay is not measured.",
+              "order": 0
+            }
+          },
+          {
+            "block_id": "display",
+            "device": {
+              "model": "display",
+              "picture_layout": null,
+              "video_layout": null,
+              "basis": "GFX 50R 3.11 display control bit-16 handshake polled by 0xcf6adc. A falling request completes after the declared frame period; the delay is not measured. GFX 50R 3.11 configuration copy 0xcfc644 writes 0xfff66000, +0x4, +0x20 and +0xc8; the words read back their last write. Routine 0xcfd224 sets bit 28 of +0x2000 (0xfff66000) and polls until it reads clear, the same request as X-T20 2.11 0xca9df0; it is declared to complete at once, not measured. Scanout: emulated GFX 50R 3.11 at 700M instructions holds the X-T20 output 1 layout here: video format 0x333 at +0x010, size 0x3ff02ff (1024 x 768) at +0x02c, buffer +0x030, OSD layer 0 enabled at +0x200 with size +0x220 and buffer +0x230. Captured as host output 0; the period is a declared capture rate, not panel timing.",
+              "frame_basis": "GFX 50R 3.11 timing banks at 0xfff5a000 and 0xfff65000; GIC routes from interrupt table 0xfb93ac rows 0x4c-0x4e and 0x49-0x4b. Frame period 16666 and stop delay 16 are declared guest ticks, not measured camera timing.",
+              "period_ticks": 16666,
+              "timing": {
+                "bases": [
+                  4294287360,
+                  4294332416
+                ],
+                "stop_ticks": 16
+              },
+              "clear_bits": [
+                {
+                  "offset": 8192,
+                  "mask": 268435456
+                }
+              ],
+              "handshake_ticks": 16666,
+              "scanout": {
+                "output": 0,
+                "period_ticks": 800000
+              },
+              "order": 1
+            }
+          },
+          {
+            "block_id": "frame-sync",
+            "device": {
+              "model": "frame_sync",
+              "interrupts": 4294152512,
+              "period_ticks": 800000,
+              "sources": [
+                {
+                  "status_bit": 0
+                },
+                {
+                  "status_bit": 8
+                }
+              ],
+              "basis": "GFX 50R 3.11 frame sync: the X-T20 law, except bit 0 of +0x00. 0xc8a530 clears it and 0x1a15668 polls it about eleven times through 0xc8a4f8; still clear, it returns 0x86 and 0x1b57db4 restarts the SETUP to REC sequence. The camera reaches REC, so the bit reads set again at once. Not measured: FF80 reads of 0xfff38000 hang the camera (lab/gfx50r-sd-blink/runs/gfx50r-frame-sync-1).",
+              "reads_set_after_clear": true
+            }
+          }
+        ],
+        "dram_basis": "Declared discovery input: synthetic 1 GiB physical backing; RAM population is not measured. The shared XPP uncached alias is selected separately."
+      }
+    }
+  },
   "connections": [
     {
       "id": "flash-storage",
-      "kind": "control",
-      "signals": []
+      "kind": "control"
     }
   ],
   "parts": [
@@ -28,55 +87,5 @@
       "target_id": "gfx50r-flash",
       "signal": "storage"
     }
-  ],
-  "hardware": {
-    "serial_attachments": [],
-    "gpio_feedback": [],
-    "keypad_samples": {},
-    "thermal_connection_ids": [],
-    "profiles": {
-      "gfx50r-discovery": {
-        "dram_basis": "Declared discovery input: synthetic 1 GiB physical backing; RAM population is not measured. The shared XPP uncached alias is selected separately.",
-        "register_maps": {
-          "display_frames": {
-            "irq_routes": [
-              112,
-              113,
-              114,
-              117,
-              118,
-              119
-            ],
-            "period_ticks": 16666,
-            "timing": {
-              "bases": [
-                4294287360,
-                4294332416
-              ],
-              "stop_ticks": 16
-            },
-            "basis": "GFX 50R 3.11 timing banks at 0xfff5a000 and 0xfff65000; GIC routes from interrupt table 0xfb93ac rows 0x4c-0x4e and 0x49-0x4b. Frame period 16666 and stop delay 16 are declared guest ticks, not measured camera timing."
-          },
-          "display_outputs": [
-            {
-              "base": 4294283264,
-              "size": 4096,
-              "set_bits": [],
-              "clear_bits": [],
-              "handshake_ticks": 16666,
-              "basis": "GFX 50R 3.11 display control bit-16 handshake polled by 0xcf6adc. A falling request completes after the declared frame period; the delay is not measured."
-            },
-            {
-              "base": 4294328320,
-              "size": 4096,
-              "set_bits": [],
-              "clear_bits": [],
-              "handshake_ticks": 16666,
-              "basis": "GFX 50R 3.11 display control bit-16 handshake polled by 0xcf6adc. A falling request completes after the declared frame period; the delay is not measured."
-            }
-          ]
-        }
-      }
-    }
-  }
+  ]
 }

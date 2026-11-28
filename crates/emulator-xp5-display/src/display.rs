@@ -147,10 +147,20 @@ impl Display {
         })
     }
     fn scanout(&mut self, cx: &mut Cx<'_>) -> Result<(), String> {
-        let decoder=fujimod_framebuffer_xp5::Decoder{bank:self.bank,regs:&self.state.regs,
-            formats:self.formats.map(|p|p.map_or(fujimod_framebuffer_xp5::Encoding::EmulatorConverted,fujimod_framebuffer_xp5::Encoding::Linear))};
-        let (planes,messages)=decoder.planes(|a,n|cx.ram_bytes(a,n))?;
-        for message in messages {cx.log(&message);}
+        let decoder = fujimod_framebuffer_xp5::Decoder {
+            bank: self.bank,
+            regs: &self.state.regs,
+            formats: self.formats.map(|p| {
+                p.map_or(
+                    fujimod_framebuffer_xp5::Encoding::EmulatorConverted,
+                    fujimod_framebuffer_xp5::Encoding::Linear,
+                )
+            }),
+        };
+        let (planes, messages) = decoder.planes(|a, n| cx.ram_bytes(a, n))?;
+        for message in messages {
+            cx.log(&message);
+        }
         let work_width = planes
             .iter()
             .map(|p| p.work_x + p.work_width)
@@ -594,7 +604,9 @@ mod tests {
         let clocks = Clocks::new();
         let mut h = OutputHost::default();
         for (base, n, d) in [(0xffa13000, 99, 0x10f), (0xffa14000, 1, 0x100)] {
-            let mut pll = crate::panel_clock::PanelPll::new(base, clocks.clone()).unwrap();
+            let mut pll =
+                crate::panel_clock::PanelPll::new(base, clocks.clone(), Default::default())
+                    .unwrap();
             write(&mut pll, &mut h, base, n);
             write(&mut pll, &mut h, base + 0x40, d);
         }
@@ -649,7 +661,9 @@ mod tests {
                 16_666_666.667,
             ),
         ] {
-            let mut pll = crate::panel_clock::PanelPll::new(0xffa11000, clocks.clone()).unwrap();
+            let mut pll =
+                crate::panel_clock::PanelPll::new(0xffa11000, clocks.clone(), Default::default())
+                    .unwrap();
             write(&mut pll, &mut h, 0xffa11000, n);
             write(&mut pll, &mut h, 0xffa11040, divider);
             let mut d = Display::new(
@@ -746,7 +760,58 @@ mod tests {
         }
     }
     #[test]
-    fn packed_picture_uses_dma_crop_and_rejects_unknown_phase() {
+    fn bank1_blank_then_enabled_plane_and_disabled_scanout() {
+        let (mut d, mut h) = setup(1);
+        let base = d.base();
+        // Give the empty bank a canvas and a programmed pixel clock.
+        let mut pll =
+            crate::panel_clock::PanelPll::new(0xffa11000, d.clocks.clone(), Default::default())
+                .unwrap();
+        write(&mut pll, &mut h, 0xffa11000, 1);
+        write(&mut d, &mut h, base + 0x14, 2);
+        write(&mut d, &mut h, base + 0x24, 2);
+        write(&mut d, &mut h, base + 8, 0);
+        due(&mut d, &mut h);
+        due(&mut d, &mut h);
+        assert_eq!(h.frames.len(), 1);
+        assert_eq!(
+            (h.frames[0].output, h.frames[0].width, h.frames[0].height),
+            (1, 2, 2)
+        );
+        assert_eq!(h.frames[0].rgba, [0, 0, 0, 255].repeat(4));
+        let blank_sequence = h.frames[0].sequence;
+
+        // The preconfigured 2x2 OSD uses synthetic pixels from the host's RAM.
+        write(&mut d, &mut h, base + 0x5c, 0);
+        write(&mut d, &mut h, base + 8, 1 << 20);
+        for _ in 0..3 {
+            due(&mut d, &mut h);
+        }
+        assert_eq!(h.frames.len(), 2);
+        assert_eq!(h.frames[1].sequence, blank_sequence + 1);
+        assert_eq!(h.frames[1].output, 1);
+        assert_eq!(
+            h.frames[1].rgba,
+            [
+                255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
+            ]
+        );
+
+        let token = d.state.generation;
+        write(&mut d, &mut h, base + 4, 0);
+        let frame_count = h.frames.len();
+        let irq_count = h.irqs.len();
+        h.now += 1_000_000_000;
+        let mut cx = Cx::new(&mut h, 0, 0, 0);
+        d.event(&mut cx, token);
+        assert_eq!(cx.refusal(), None);
+        assert_eq!(d.next_deadline(h.now), None);
+        assert_eq!(h.frames.len(), frame_count);
+        assert_eq!(h.irqs.len(), irq_count);
+    }
+
+    #[test]
+    fn packed_picture_uses_dma_crop_and_rejects_split_packing() {
         let (mut d, mut h) = setup(1);
         let base = d.base();
         let a = 0x370;
@@ -772,14 +837,18 @@ mod tests {
                 255, 255, 255, 255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255, 255
             ]
         );
-        write(&mut d, &mut h, base + a + 0x2c, 1);
+        // 10-bit three-per-word packing (control bit 8) is not decoded.
+        write(&mut d, &mut h, base + a + 0x10, 0x100);
         due(&mut d, &mut h);
         due(&mut d, &mut h);
         h.now = d.next_deadline(h.now).unwrap();
         let irqs = h.irqs.len();
         let mut cx = Cx::new(&mut h, 0, 0, 0);
         d.advance(&mut cx);
-        assert!(cx.refusal().unwrap().contains("fractional phase"));
+        let refusal = cx.refusal().unwrap();
+        assert!(refusal.contains("fractional phase"), "{refusal}");
+        assert!(refusal.contains("group0"), "{refusal}");
+        assert!(refusal.contains("+10(control)=0x100"), "{refusal}");
         assert_eq!(h.irqs.len(), irqs);
         assert_eq!(h.frames.len(), 1);
     }
@@ -804,7 +873,9 @@ mod tests {
         let next = (1 << 32) + 160;
         h.ram[128..144].copy_from_slice(&[0, 0, 255, 255].repeat(4));
         h.ram[160..176].copy_from_slice(&[255; 16]);
-        let header = fujimod_framebuffer_xp5::emulator_codec::encode(primary, 2, 2, &h.ram[128..144]).unwrap();
+        let header =
+            fujimod_framebuffer_xp5::emulator_codec::encode(primary, 2, 2, &h.ram[128..144])
+                .unwrap();
         h.ram[80..112].copy_from_slice(&header);
         for (o, v) in [
             (8, 1 << 20),
@@ -824,7 +895,8 @@ mod tests {
         write(&mut d, &mut h, base + a + 4, 160);
         d.scanout(&mut Cx::new(&mut h, 0, 0, 0)).unwrap();
         assert_eq!(h.frames.len(), 1);
-        let header = fujimod_framebuffer_xp5::emulator_codec::encode(next, 2, 2, &h.ram[160..176]).unwrap();
+        let header =
+            fujimod_framebuffer_xp5::emulator_codec::encode(next, 2, 2, &h.ram[160..176]).unwrap();
         h.ram[80..112].copy_from_slice(&header);
         d.scanout(&mut Cx::new(&mut h, 0, 0, 0)).unwrap();
         assert_eq!(h.frames.len(), 2);

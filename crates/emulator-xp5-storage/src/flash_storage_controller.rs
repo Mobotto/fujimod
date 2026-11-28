@@ -13,6 +13,10 @@ struct State {
     #[serde(default)]
     rx_fifo: std::collections::VecDeque<u8>,
     configuration_complete: bool,
+    /// Dummy cycles the part's volatile configuration register selects for its
+    /// fast reads, once the controller has written it.
+    #[serde(default)]
+    volatile_dummy_cycles: Option<u8>,
 }
 /// One installed serial NOR part: its identity and the opcodes, address bytes
 /// and dummy cycles the controller is allowed to issue to it.
@@ -59,12 +63,29 @@ impl Part {
             (Self::Quad20bb20, 0x20 | 0x21) => Some(Erase(0x1000)),
             (Self::Quad20bb20, 0xd8 | 0xdc) => Some(Erase(0x10000)),
             // MT35XU: 4-byte read, octal-output and octal-I/O 4-byte fast reads,
-            // 4-byte page program, 4 KiB and 128 KiB 4-byte erases.
-            (Self::MicronMt35xu01g, 0x13 | 0xcc | 0xfd) => Some(Read),
+            // 4-byte page program, 4 KiB and 128 KiB 4-byte erases, and the
+            // volatile configuration register write.
+            (Self::MicronMt35xu01g, 0x13) => Some(Read),
+            (Self::MicronMt35xu01g, 0xcc | 0xfd) => Some(FastRead),
+            (Self::MicronMt35xu01g, 0x81) => Some(WriteVolatile),
             (Self::MicronMt35xu01g, 0x12) => Some(Program),
             (Self::MicronMt35xu01g, 0x21) => Some(Erase(0x1000)),
             (Self::MicronMt35xu01g, 0xdc) => Some(Erase(0x20000)),
             _ => None,
+        }
+    }
+    /// The dummy cycles a fast read of this part runs with, as its volatile
+    /// configuration register selects them. Only the dummy-cycle register
+    /// (address 1) and the 20-cycle setting of its aperture reads are modeled.
+    fn volatile_dummy_cycles(self, address: u32, value: u8) -> Result<u8, String> {
+        let reads = self.aperture_reads().unwrap_or(&[]);
+        if address == 1 && reads.iter().any(|r| r.dummy_cycles == value) {
+            Ok(value)
+        } else {
+            Err(format!(
+                "serial NOR part {:#08x} volatile register {address:#x} write {value:#x} is not modeled",
+                self.jedec()
+            ))
         }
     }
     /// Aperture read setups the part answers, or None while unchecked.
@@ -73,8 +94,16 @@ impl Part {
             Self::Quad20bb20 => None,
             // Octal-I/O and octal-output 4-byte fast reads with 20 dummy cycles.
             Self::MicronMt35xu01g => Some(&[
-                ApertureRead { opcode: 0xfd, address_bytes: 4, dummy_cycles: 20 },
-                ApertureRead { opcode: 0xcc, address_bytes: 4, dummy_cycles: 20 },
+                ApertureRead {
+                    opcode: 0xfd,
+                    address_bytes: 4,
+                    dummy_cycles: 20,
+                },
+                ApertureRead {
+                    opcode: 0xcc,
+                    address_bytes: 4,
+                    dummy_cycles: 20,
+                },
             ]),
         }
     }
@@ -86,8 +115,11 @@ enum Command {
     Status,
     Identity,
     Read,
+    /// A read whose dummy cycles come from the volatile configuration register.
+    FastRead,
     Program,
     Erase(usize),
+    WriteVolatile,
 }
 pub struct Controller {
     state: State,
@@ -107,10 +139,19 @@ impl Controller {
                 tx: Vec::new(),
                 rx_fifo: Default::default(),
                 configuration_complete: false,
+                volatile_dummy_cycles: None,
             },
             flash_storage,
             part,
         }
+    }
+    /// The part as an earlier boot stage left it: its volatile dummy-cycle
+    /// register already selects `cycles`, as if register 1 had been written
+    /// with that value before this controller ran. Only settings the part
+    /// models are accepted.
+    pub fn inherit_volatile_dummy_cycles(mut self, cycles: u8) -> Result<Self, String> {
+        self.state.volatile_dummy_cycles = Some(self.part.volatile_dummy_cycles(1, cycles)?);
+        Ok(self)
     }
     /// The aperture's configured read opcode and dummy cycles must be a read
     /// the installed part answers.
@@ -120,6 +161,12 @@ impl Controller {
         };
         let opcode = self.state.regs[0x44 / 4] as u8;
         let dummy = self.state.regs[0x74 / 4];
+        if self.state.volatile_dummy_cycles.map(u32::from) != Some(dummy) {
+            return Err(format!(
+                "serial NOR part {:#08x} aperture read {opcode:#x} with {dummy} dummy cycles before its volatile dummy-cycle register selects them",
+                self.part.jedec()
+            ));
+        }
         if reads
             .iter()
             .any(|r| r.opcode == opcode && u32::from(r.dummy_cycles) == dummy)
@@ -137,6 +184,7 @@ impl Controller {
             o,
             0 | 4
                 | 8
+                | 0xc
                 | 0x10
                 | 0x14
                 | 0x18
@@ -150,11 +198,18 @@ impl Controller {
                 | 0x44
                 | 0x48
                 | 0x50
+                // The X-E5 1.12 loader initializes the controller's slot registers
+                // (0x60, 0x70, 0x90) whatever the installed flash technology; their
+                // accessor stubs start at 0xff81578c (0x60). Plain latches, as in the
+                // serial-NAND model.
+                | 0x60
                 | 0x64
                 | 0x68
+                | 0x70
                 | 0x74
                 | 0x78
                 | 0x80
+                | 0x90
                 | 0x94
                 | 0x98
                 | 0xa0
@@ -201,22 +256,48 @@ impl Controller {
                 flash_storage.session.write_enable = false;
                 self.state.complete = true;
             }
-            Command::Status | Command::Identity | Command::Read => {
+            Command::Status | Command::Identity | Command::Read | Command::FastRead => {
                 let count = (self.state.regs[0xa0 / 4] & 0x7ff) as usize + 1;
                 self.state.rx_fifo = match command {
                     Command::Status => {
                         vec![(flash_storage.session.write_enable as u8) << 1; count].into()
                     }
                     Command::Identity => (0..count)
-                        .map(|i| if i < 3 { (jedec >> (16 - i * 8)) as u8 } else { 0xff })
+                        .map(|i| {
+                            if i < 3 {
+                                (jedec >> (16 - i * 8)) as u8
+                            } else {
+                                0xff
+                            }
+                        })
                         .collect(),
-                    _ => flash_storage
-                        .read_device(self.state.regs[0x50 / 4] as u64, count)?
-                        .into(),
+                    _ => {
+                        if command == Command::FastRead
+                            && self.state.volatile_dummy_cycles.is_none()
+                        {
+                            return Err(format!(
+                                "serial NOR fast read {cmd:#x} before the volatile dummy-cycle register is written"
+                            ));
+                        }
+                        flash_storage
+                            .read_device(self.state.regs[0x50 / 4] as u64, count)?
+                            .into()
+                    }
                 };
                 self.state.complete = true;
             }
             Command::Program => {}
+            Command::WriteVolatile => {
+                if !flash_storage.session.write_enable {
+                    return Err("serial NOR volatile register write without WREN".into());
+                }
+                let count = (self.state.regs[0xa0 / 4] & 0x7ff) as usize + 1;
+                if count != 1 {
+                    return Err(format!(
+                        "serial NOR volatile register write of {count} bytes is not modeled"
+                    ));
+                }
+            }
             Command::Erase(size) => {
                 flash_storage.erase(self.state.regs[0x50 / 4] as u64, size)?;
                 self.state.complete = true;
@@ -225,6 +306,12 @@ impl Controller {
         Ok(())
     }
     fn stop(&mut self) -> Result<(), String> {
+        if self.part.pio(self.cmd()) == Some(Command::WriteVolatile) && !self.state.tx.is_empty() {
+            let address = self.state.regs[0x50 / 4];
+            self.state.volatile_dummy_cycles =
+                Some(self.part.volatile_dummy_cycles(address, self.state.tx[0])?);
+            self.flash_storage.lock().unwrap().session.write_enable = false;
+        }
         if self.part.pio(self.cmd()) == Some(Command::Program) && !self.state.tx.is_empty() {
             self.flash_storage
                 .lock()
@@ -256,7 +343,7 @@ impl Controller {
                     0xff
                 }
             }
-            Some(Command::Read) => s.read_device(
+            Some(Command::Read | Command::FastRead) => s.read_device(
                 self.state.regs[0x50 / 4] as u64 + self.state.cursor as u64,
                 1,
             )?[0],
@@ -316,7 +403,12 @@ impl Device for Controller {
                     || (self.state.active
                         && matches!(
                             self.part.pio(self.cmd()),
-                            Some(Command::Status | Command::Identity | Command::Read)
+                            Some(
+                                Command::Status
+                                    | Command::Identity
+                                    | Command::Read
+                                    | Command::FastRead
+                            )
                         ));
                 let complete = self.state.complete
                     || self
@@ -340,7 +432,12 @@ impl Device for Controller {
         let v = v as u32;
         let result = match o {
             0x80 => {
-                if !self.state.active || self.part.pio(self.cmd()) != Some(Command::Program) {
+                if !self.state.active
+                    || !matches!(
+                        self.part.pio(self.cmd()),
+                        Some(Command::Program | Command::WriteVolatile)
+                    )
+                {
                     Err("unsupported flash storage FIFO write".into())
                 } else {
                     self.state.tx.push(v as u8);
@@ -368,8 +465,11 @@ impl Device for Controller {
                 Ok(())
             }
             0xd0 => {
-                if v & !0x101 != 0 {
-                    Err("unsupported flash storage FIFO reset".into())
+                // Self-clearing resets: bits 0, 8 and 9 (reads return 0), as on the serial-NAND
+                // controller. The X-E5 1.12 mixed flash driver sets bit 8 (0x14a5850) and
+                // bit 9 (0x14a5878) from its reset routine at 0x14a3dcc.
+                if v & !0x301 != 0 {
+                    Err(format!("unsupported flash storage FIFO reset {v:#x}"))
                 } else {
                     Ok(())
                 }
@@ -387,11 +487,13 @@ impl Device for Controller {
                     self.flash_storage.lock().unwrap().session.program_mode =
                         self.part.pio(v as u8) == Some(Command::Program);
                 }
-                if o == 0x74 {
-                    self.check_aperture_read()
-                } else {
-                    Ok(())
+                if o == 0x44 || o == 0x74 {
+                    // Configuring is always accepted; a setup the part cannot answer
+                    // only fails when the aperture is actually read through it.
+                    self.flash_storage.lock().unwrap().session.aperture_fault =
+                        self.check_aperture_read().err();
                 }
+                Ok(())
             }
         };
         if let Err(e) = result {
@@ -424,6 +526,8 @@ mod tests {
         let mut cx = Cx::new(&mut host, 0, 0, 0);
         // Aperture window words and the per-opcode format fields a setup program writes.
         for (offset, value) in [
+            // An SD card stage's own serial flash setup stores 2 here (X-T5, 0xff81ada4).
+            (0xc, 2),
             (0x24, 0xf000_0000),
             (0x28, u32::MAX),
             (0x2c, u32::MAX),
@@ -480,12 +584,94 @@ mod tests {
         controller.begin().unwrap();
         let id: Vec<u8> = (0..3).map(|_| controller.rx().unwrap()).collect();
         assert_eq!(id, [0x2c, 0x5b, 0x1b]);
-        for opcode in [0x13, 0xcc, 0xfd] {
+        controller.state.regs[0x40 / 4] = 0x13;
+        controller.state.regs[0x50 / 4] = 16;
+        controller.begin().unwrap();
+        assert_eq!(controller.rx().unwrap(), 16);
+        write_dummy_cycles(&mut controller, 1, 0x14).unwrap();
+        for opcode in [0xcc, 0xfd] {
             controller.state.regs[0x40 / 4] = opcode;
             controller.state.regs[0x50 / 4] = 16;
             controller.begin().unwrap();
             assert_eq!(controller.rx().unwrap(), 16);
         }
+    }
+
+    /// WREN, then a one-byte volatile register write, as a device initializer
+    /// issues it: opcode in `+40`, register address in `+50`, count in `+a0`.
+    fn write_dummy_cycles(
+        controller: &mut Controller,
+        address: u32,
+        value: u8,
+    ) -> Result<(), String> {
+        controller.state.regs[0] = 1;
+        controller.state.regs[0x40 / 4] = 0x06;
+        controller.begin()?;
+        controller.state.regs[0x40 / 4] = 0x81;
+        controller.state.regs[0x50 / 4] = address;
+        controller.state.regs[0xa0 / 4] = 0;
+        controller.begin()?;
+        controller.state.tx.push(value);
+        controller.stop()
+    }
+
+    #[test]
+    fn octal_part_fast_reads_wait_for_its_dummy_cycle_register() {
+        let (_, mut controller) = mt35xu();
+        controller.state.regs[0] = 1;
+        controller.state.regs[0x40 / 4] = 0xfd;
+        assert!(
+            controller
+                .begin()
+                .unwrap_err()
+                .contains("volatile dummy-cycle register")
+        );
+        write_dummy_cycles(&mut controller, 1, 0x14).unwrap();
+        assert_eq!(controller.state.volatile_dummy_cycles, Some(20));
+        controller.state.regs[0x40 / 4] = 0xfd;
+        controller.begin().unwrap();
+    }
+
+    #[test]
+    fn volatile_register_write_is_limited_to_the_modeled_setting() {
+        let (storage, mut controller) = mt35xu();
+        controller.state.regs[0] = 1;
+        controller.state.regs[0x40 / 4] = 0x81;
+        controller.state.regs[0xa0 / 4] = 0;
+        assert!(controller.begin().unwrap_err().contains("without WREN"));
+        // The initializer's write: byte 0x14 at register address 1, consuming WREN.
+        write_dummy_cycles(&mut controller, 1, 0x14).unwrap();
+        assert!(!storage.lock().unwrap().session.write_enable);
+        // Other registers and values, and multi-byte writes, are not modeled.
+        let err = write_dummy_cycles(&mut controller, 0, 0xe7).unwrap_err();
+        assert!(
+            err.contains("register 0x0 write 0xe7 is not modeled"),
+            "{err}"
+        );
+        let err = write_dummy_cycles(&mut controller, 1, 0x08).unwrap_err();
+        assert!(
+            err.contains("register 0x1 write 0x8 is not modeled"),
+            "{err}"
+        );
+        controller.state.regs[0x40 / 4] = 0x06;
+        controller.begin().unwrap();
+        controller.state.regs[0x40 / 4] = 0x81;
+        controller.state.regs[0xa0 / 4] = 1;
+        assert!(controller.begin().unwrap_err().contains("2 bytes"));
+    }
+
+    #[test]
+    fn quad_part_refuses_volatile_register_writes() {
+        let storage = Arc::new(Mutex::new(Storage::new(vec![0; 16]).unwrap()));
+        let mut controller = Controller::new(storage, Part::Quad20bb20);
+        controller.state.regs[0] = 1;
+        controller.state.regs[0x40 / 4] = 0x81;
+        assert!(
+            controller
+                .begin()
+                .unwrap_err()
+                .contains("for part 0x20bb20")
+        );
     }
 
     #[test]
@@ -495,7 +681,12 @@ mod tests {
         // Three-byte read and quad-I/O read belong to the quad part only.
         for opcode in [0x03, 0xec] {
             controller.state.regs[0x40 / 4] = opcode;
-            assert!(controller.begin().unwrap_err().contains("for part 0x2c5b1b"));
+            assert!(
+                controller
+                    .begin()
+                    .unwrap_err()
+                    .contains("for part 0x2c5b1b")
+            );
         }
     }
 
@@ -516,12 +707,109 @@ mod tests {
         let (_, mut controller) = mt35xu();
         controller.state.regs[0x44 / 4] = 0xfd;
         controller.state.regs[0x74 / 4] = 20;
+        assert!(
+            controller
+                .check_aperture_read()
+                .unwrap_err()
+                .contains("before its volatile")
+        );
+        write_dummy_cycles(&mut controller, 1, 0x14).unwrap();
         assert!(controller.check_aperture_read().is_ok());
         controller.state.regs[0x74 / 4] = 10;
-        assert!(controller.check_aperture_read().unwrap_err().contains("0xfd with 10"));
+        assert!(
+            controller
+                .check_aperture_read()
+                .unwrap_err()
+                .contains("0xfd with 10")
+        );
         controller.state.regs[0x44 / 4] = 0xec;
         controller.state.regs[0x74 / 4] = 10;
         assert!(controller.check_aperture_read().is_err());
-        assert_eq!(Part::from_jedec(0xef4018).unwrap_err(), "unsupported serial NOR part 0xef4018");
+        assert_eq!(
+            Part::from_jedec(0xef4018).unwrap_err(),
+            "unsupported serial NOR part 0xef4018"
+        );
+    }
+
+    #[test]
+    fn inherited_dummy_cycles_stand_in_for_an_earlier_stage_write() {
+        let (_, controller) = mt35xu();
+        let mut controller = controller.inherit_volatile_dummy_cycles(20).unwrap();
+        controller.state.regs[0x44 / 4] = 0xfd;
+        controller.state.regs[0x74 / 4] = 20;
+        assert!(controller.check_aperture_read().is_ok());
+        let saved = controller.save();
+        controller.state.volatile_dummy_cycles = None;
+        controller.restore(&saved).unwrap();
+        assert_eq!(controller.state.volatile_dummy_cycles, Some(20));
+        // A later write of the same setting is still checked as before.
+        write_dummy_cycles(&mut controller, 1, 0x14).unwrap();
+        // Only a setting the part models can be inherited, and only by a part
+        // whose aperture reads are checked.
+        let (_, controller) = mt35xu();
+        let err = controller.inherit_volatile_dummy_cycles(16).err().unwrap();
+        assert!(
+            err.contains("register 0x1 write 0x10 is not modeled"),
+            "{err}"
+        );
+        let storage = Arc::new(Mutex::new(Storage::new(vec![0; 0x100]).unwrap()));
+        let quad = Controller::new(storage, Part::from_jedec(0x20bb20).unwrap());
+        assert!(quad.inherit_volatile_dummy_cycles(20).is_err());
+    }
+
+    #[test]
+    fn unsupported_setup_is_latched_and_refused_only_when_the_aperture_is_read() {
+        use fujimod_emulator_devices::test_host::recording::RecordingHost;
+        let (storage, mut controller) = mt35xu();
+        // The part answers its 20-dummy fast read only after the volatile register selects it.
+        write_dummy_cycles(&mut controller, 1, 0x14).unwrap();
+        let medium = crate::flash_storage::Medium::Nor(storage.clone());
+        let mut host = RecordingHost::default();
+        let mut cx = Cx::new(&mut host, 0, 0, 0);
+        // Default quad setup (0xec, 10 dummies): configuring is accepted and latched.
+        controller.write(&mut cx, 0xff90a044, 4, 0xec);
+        controller.write(&mut cx, 0xff90a074, 4, 10);
+        assert_eq!(cx.refusal(), None);
+        assert_eq!(controller.read(&mut cx, 0xff90a074, 4), 10);
+        // Reading through that setup is refused.
+        assert!(
+            medium
+                .read_device(0, 4)
+                .unwrap_err()
+                .contains("0xec with 10")
+        );
+        // Reprogramming to a setup the part answers clears the fault.
+        controller.write(&mut cx, 0xff90a044, 4, 0xfd);
+        controller.write(&mut cx, 0xff90a074, 4, 20);
+        assert_eq!(cx.refusal(), None);
+        assert_eq!(medium.read_device(0, 4).unwrap(), [0, 1, 2, 3]);
+        // A bad dummy count alone is also refused at read time.
+        controller.write(&mut cx, 0xff90a074, 4, 10);
+        assert!(
+            medium
+                .read_device(0, 4)
+                .unwrap_err()
+                .contains("0xfd with 10")
+        );
+    }
+    #[test]
+    fn the_self_clearing_resets_and_slot_registers_of_the_x_e5_loader_are_accepted() {
+        use fujimod_emulator_devices::test_host::recording::RecordingHost;
+        let (_, mut controller) = mt35xu();
+        let mut host = RecordingHost::default();
+        let mut cx = Cx::new(&mut host, 0, 0, 0);
+        // The X-E5 1.12 mixed flash driver sets bit 8 (0x14a5850) and bit 9 (0x14a5878).
+        for reset in [0x1, 0x100, 0x200, 0x301] {
+            controller.write(&mut cx, 0xff90a0d0, 4, reset);
+            assert_eq!(cx.refusal(), None, "reset {reset:#x}");
+            assert_eq!(controller.read(&mut cx, 0xff90a0d0, 4), 0);
+        }
+        for slot in [0x60, 0x70, 0x90] {
+            controller.write(&mut cx, 0xff90a000 + slot, 4, 0x1234);
+            assert_eq!(cx.refusal(), None, "slot register {slot:#x}");
+            assert_eq!(controller.read(&mut cx, 0xff90a000 + slot, 4), 0x1234);
+        }
+        controller.write(&mut cx, 0xff90a0d0, 4, 0x400);
+        assert!(cx.refusal().is_some());
     }
 }

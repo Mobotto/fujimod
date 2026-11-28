@@ -5,6 +5,9 @@
 /bindings/javascript/pkg/
 /bindings/javascript/dist/
 /bindings/javascript/node_modules/
+/apps/emulator-gui/dist/
+/apps/emulator-gui/node_modules/
+/apps/emulator-gui/src-tauri/gen/
 
 __pycache__/
 .pytest_cache/

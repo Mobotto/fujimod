@@ -13,6 +13,9 @@ pub struct Inputs {
     pub boot_rom: Option<PathBuf>,
     pub card_image: Option<PathBuf>,
     pub card_files: Vec<(String, PathBuf)>,
+    /// The card in SD slot 2 of an XP5 loader start: a raw image, or files for a volume.
+    pub second_card_image: Option<PathBuf>,
+    pub second_card_files: Vec<(String, PathBuf)>,
     pub scene: Option<PathBuf>,
     pub engine: Option<String>,
     pub manifest: Option<PathBuf>,
@@ -29,15 +32,17 @@ pub struct Inputs {
     pub access_point: Option<String>,
     /// Explicit 20-byte MT5931 capability fixture.
     pub capability_reply: Option<Vec<u8>>,
+    /// Named camera settings of the user profile an XP5 loader start boots with.
+    pub camera_settings: std::collections::BTreeMap<String, String>,
+    pub flash_seeds: Vec<(u64, PathBuf)>,
 }
 
 /// A native catalog session with its processor-specific physical input handle.
 pub enum Opened {
-    Graph(Session),
-    Xp4(Box<dyn crate::xp4_backend::Xp4Backend>),
+    Graph(Box<Session>),
     Xp5 {
-        session: Session,
-        inputs: fujimod_emulator_xp5_board::session::Inputs,
+        session: Box<Session>,
+        inputs: Box<fujimod_emulator_xp5_board::session::Inputs>,
         read_limit: usize,
     },
 }

@@ -67,6 +67,10 @@ pub const PROFILE: &str = "xpp-declared-xtrans-nearest-srgb-jfif-422-v1";
 /// The same, with the color of the programmed still tone and color units and
 /// the color unit's white balance.
 pub const FILM_PROFILE: &str = "xpp-declared-xtrans-nearest-fff47-film-relative-wb-422-v1";
+/// The same with a second, memory-fed raster layout. The sensor DMA retains
+/// its declared phase and the memory-fed X-Trans mosaic starts at phase zero.
+pub const FILM_MEDIA_PROFILE: &str =
+    "xpp-declared-xtrans-nearest-fff47-film-relative-wb-media-422-v1";
 
 /// Q12 factors that move the programmed white balance's R and B ratios to
 /// green from the declared `reference` gains to the programmed ones.
@@ -80,11 +84,17 @@ pub fn white_balance(words: &BTreeMap<u64, u32>, reference: [u32; 3]) -> Result<
     if gains.contains(&0) || reference.contains(&0) {
         return Err("Still development before the white balance was programmed".into());
     }
-    Ok(std::array::from_fn(|c| {
+    Ok(relative(gains, reference))
+}
+
+/// Q12 factors that move each of `gains`' ratios to green from `reference`'s
+/// to their own; neither holds a zero.
+fn relative(gains: [u32; 3], reference: [u32; 3]) -> [u32; 3] {
+    std::array::from_fn(|c| {
         let factor = ((u64::from(gains[c]) * u64::from(reference[1])) << 12)
             / (u64::from(gains[1]) * u64::from(reference[c]));
         factor.min(u64::from(u32::MAX)) as u32
-    }))
+    })
 }
 
 /// Color-unit word of each X70 film-stage word the film law reads.
@@ -252,22 +262,49 @@ fn byte(v: i32) -> u8 {
 ///   at +0x204 (nine packed signed 13-bit halves, rows Y, Cb, Cr).
 ///
 /// Declared, not read: the black and white levels ([`crate::imaging::BLACK`],
-/// [`crate::imaging::WHITE`]), no white balance, the points joined linearly,
-/// a curve's output taken as its top 8 bits and the chroma offset 128. The
-/// pages' other units (brightness gain, chroma modes and matrix, luma bands,
-/// channel gains, 3D lookup table) are not applied.
+/// [`crate::imaging::WHITE`]), the points joined linearly, a curve's output
+/// taken as its top 8 bits and the chroma offset 128. White balance is off
+/// unless [`FirmwareColor::with_white_balance`] reads the tone page's
+/// channel gains, the 2x2 chroma matrix unless
+/// [`FirmwareColor::with_chroma_matrix`] reads the YCbCr page's, and the
+/// luma bands unless [`FirmwareColor::with_luma_bands`] reads the YCbCr
+/// page's. The pages' other units (brightness gain, chroma modes, 3D lookup
+/// table) are not applied.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FirmwareColor {
     matrix: [[i32; 3]; 3],
     /// One 14-bit input to byte lookup per output channel.
     curves: [Vec<u8>; 3],
+    /// The YCbCr page's four luma band bounds and five (slope, Q8 gain)
+    /// bands, when [`Self::with_luma_bands`] reads programmed bands.
+    luma_bands: Option<([i32; 4], [(i32, i32); 5])>,
     ycbcr: [[i32; 3]; 3],
+    /// Q12 factors of the tone page's channel gains relative to a declared
+    /// reference, when [`Self::with_white_balance`] reads programmed gains.
+    white_balance: Option<[u32; 3]>,
+    /// The YCbCr page's Q10 2x2 chroma matrix (rows Cb, Cr), when
+    /// [`Self::with_chroma_matrix`] reads one that is switched on.
+    chroma: Option<[[i32; 2]; 2]>,
 }
 
 const TONE_MATRIX: u64 = 0x204;
 const TONE_WIDTHS: u64 = 0x21c;
 const TONE_CURVES: [u64; 3] = [0x224, 0x264, 0x2a4];
+/// The tone page's channel gains, R, G, B: the low and high halves of +0x088
+/// and the low half of +0x08c.
+const TONE_GAINS: [(u64, u32); 3] = [(0x088, 0), (0x088, 16), (0x08c, 0)];
 const YCBCR_MATRIX: u64 = 0x204;
+/// The YCbCr page's luma band bounds (+0x258, four bytes) and bands
+/// (+0x25c..+0x26c, five words: signed 11-bit slope low, 10-bit gain high).
+const LUMA_BOUNDS: u64 = 0x258;
+const LUMA_BANDS: u64 = 0x25c;
+/// The YCbCr page's switches (+0x200): bit 4 turns the 2x2 chroma matrix on.
+const YCBCR_SWITCHES: u64 = 0x200;
+const CHROMA_SWITCH: u32 = 1 << 4;
+/// The YCbCr page's 2x2 chroma matrix, signed 13-bit halves: m00 low and m01
+/// high at +0x238, m11 low and m10 high at +0x23c.
+const CHROMA_MATRIX: [u64; 2] = [0x238, 0x23c];
+const CHROMA_IDENTITY: [[i32; 2]; 2] = [[1024, 0], [0, 1024]];
 
 fn signed13(v: u32) -> i32 {
     ((v << 19) as i32) >> 19
@@ -322,24 +359,127 @@ impl FirmwareColor {
         Ok(Self {
             matrix,
             curves,
+            luma_bands: None,
             ycbcr,
+            white_balance: None,
+            chroma: None,
         })
     }
-    /// Y, Cb, Cr of a 14-bit linear (R, G, B) level: the matrix, each
-    /// output's curve, then the YCbCr matrix.
+    /// The same law with the white balance of the tone page's channel gains
+    /// (opt-in): each 14-bit linear level is first scaled by the Q12 factor
+    /// that moves its gain's ratio to green from the declared `reference`
+    /// gains to the programmed ones, the same relative law as [`white_balance`]
+    /// for the color unit.
+    ///
+    /// Read: the gains, R and G in the low and high halves of +0x088, B in the
+    /// low half of +0x08c. In X-T3 5.11 they are the camera's white-balance
+    /// gains times one common scale (an auto white-balance shot programs
+    /// 9149, 4822, 9309 for 573, 302, 583). Declared: the stage's place
+    /// before the matrix, the 16-bit field width and the relative law itself
+    /// (the declared scene renders neutral at the `reference` gains, so a shot
+    /// that programs them develops exactly as without this stage). Gains not
+    /// all programmed leave the stage out; a zero reference gain refuses.
+    pub fn with_white_balance(
+        mut self,
+        tone: &BTreeMap<u64, u32>,
+        reference: [u32; 3],
+    ) -> Result<Self, String> {
+        if reference.contains(&0) {
+            return Err("a declared reference white-balance gain is zero".into());
+        }
+        let gains =
+            TONE_GAINS.map(|(o, shift)| tone.get(&o).copied().unwrap_or(0) >> shift & 0xffff);
+        self.white_balance = (!gains.contains(&0)).then(|| relative(gains, reference));
+        Ok(self)
+    }
+    /// The same law with the 2x2 chroma matrix of the YCbCr page's words
+    /// (opt-in): after the YCbCr matrix, the centred chroma becomes
+    /// `Cb' = (m00 * Cb + m01 * Cr) / 1024` and
+    /// `Cr' = (m10 * Cb + m11 * Cr) / 1024` (rounded), Y unchanged.
+    ///
+    /// Read (X-T3 5.11): the switch, bit 4 of +0x200, and the layout, each
+    /// word holding a row's own gain low and its cross term high (the filler
+    /// `0x1d75c24` builds them as clipped products of per-film gains, the
+    /// setter `0x1062e9c` writes them). The monochrome films program a zero
+    /// matrix, so their chroma stays neutral. Declared: the Q10 scale (the
+    /// films' own gains lie around 1024), which row acts on Cb and which on
+    /// Cr, the stage's place right after the YCbCr matrix and the rounding.
+    /// The XP5 board's chroma matrix (`emulator-xp5-imaging`) has the same
+    /// switch bit, layout, scale and law. The switch off or the identity
+    /// leave the stage out. A matrix word the page does not hold reads as
+    /// zero, as the monochrome films program it.
+    pub fn with_chroma_matrix(mut self, ycbcr: &BTreeMap<u64, u32>) -> Self {
+        let c = |o: u64| ycbcr.get(&o).copied().unwrap_or(0);
+        let [a, b] = CHROMA_MATRIX.map(c);
+        let m = [
+            [signed13(a), signed13(a >> 16)],
+            [signed13(b >> 16), signed13(b)],
+        ];
+        let switched = c(YCBCR_SWITCHES) & CHROMA_SWITCH != 0;
+        self.chroma = (switched && m != CHROMA_IDENTITY).then_some(m);
+        self
+    }
+    /// Y, Cb, Cr of a 14-bit linear (R, G, B) level: the white balance when
+    /// read, the matrix, each output's curve, the YCbCr matrix, then the 2x2
+    /// chroma matrix and the luma bands when read.
     pub fn pixel(&self, linear: [u16; 3]) -> [i32; 3] {
-        let l = linear.map(|v| i32::from(v.min(16383)));
+        let mut linear = linear.map(|v| v.min(16383));
+        if let Some(factors) = self.white_balance {
+            linear = std::array::from_fn(|c| balanced(linear[c], factors[c]));
+        }
+        let l = linear.map(i32::from);
         let toned: [i32; 3] = std::array::from_fn(|c| {
             let m = self.matrix[c];
             (m[0] * l[0] + m[1] * l[1] + m[2] * l[2] + 512) >> 10
         });
         let rgb: [i32; 3] =
             std::array::from_fn(|c| i32::from(self.curves[c][toned[c].clamp(0, 16383) as usize]));
-        std::array::from_fn(|row| {
+        let [y, mut cb, mut cr]: [i32; 3] = std::array::from_fn(|row| {
             let m = self.ycbcr[row];
-            let v = (m[0] * rgb[0] + m[1] * rgb[1] + m[2] * rgb[2] + 512) >> 10;
-            if row == 0 { v } else { v + 128 }
-        })
+            (m[0] * rgb[0] + m[1] * rgb[1] + m[2] * rgb[2] + 512) >> 10
+        });
+        if let Some(k) = self.chroma {
+            (cb, cr) = (
+                (k[0][0] * cb + k[0][1] * cr + 512) >> 10,
+                (k[1][0] * cb + k[1][1] * cr + 512) >> 10,
+            );
+        }
+        if let Some(f) = self.luma_gain(y) {
+            cb = (cb * f + 128) >> 8;
+            cr = (cr * f + 128) >> 8;
+        }
+        [y, cb + 128, cr + 128]
+    }
+    /// The same law with the luma bands of the YCbCr page's words (opt-in):
+    /// centred Cb and Cr are scaled by `f / 256`, `f = gain + slope * Y / 256`
+    /// of band `k`, the number of bounds (+0x258 bytes) at or below Y
+    /// (0..255): a saturation that follows the luma.
+    ///
+    /// Read: the register format (X-T3 5.11 setter `0x1062e9c`, from the
+    /// filler `0x1d760f8`; the firmware's off state is bounds 0, slopes 0 and
+    /// gains 0x100, which gives `f = 256`, the identity) and the law, which is
+    /// continuous at every bound of the five films recorded and is the X70
+    /// film stage's luma band law at Q8 ([`fujimod_emulator_imaging::film`]).
+    /// Declared: the place right after the YCbCr matrix and the rounding.
+    /// Five zero gains (bands not programmed) leave the stage out.
+    pub fn with_luma_bands(mut self, ycbcr: &BTreeMap<u64, u32>) -> Self {
+        let c = |o: u64| ycbcr.get(&o).copied().unwrap_or(0);
+        let bands: [(i32, i32); 5] = std::array::from_fn(|i| {
+            let w = c(LUMA_BANDS + 4 * i as u64);
+            (((w << 21) as i32) >> 21, ((w >> 16) & 1023) as i32)
+        });
+        self.luma_bands = bands.iter().any(|&(_, gain)| gain != 0).then(|| {
+            let bounds = std::array::from_fn(|i| ((c(LUMA_BOUNDS) >> (8 * i)) & 255) as i32);
+            (bounds, bands)
+        });
+        self
+    }
+    /// The Q8 chroma gain of the luma bands at luma `y`, when read.
+    fn luma_gain(&self, y: i32) -> Option<i32> {
+        let (bounds, bands) = self.luma_bands.as_ref()?;
+        let y = y.clamp(0, 255);
+        let (slope, gain) = bands[bounds.iter().filter(|&&b| b <= y).count()];
+        Some(gain + ((slope * y) >> 8))
     }
 }
 
@@ -819,6 +959,73 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_white_balance_is_off_by_default_exact_at_its_reference_and_relative_otherwise() {
+        let (tone, ycbcr) = firmware_units();
+        let plain = FirmwareColor::from_words(&tone, &ycbcr).unwrap();
+        assert_eq!(plain.white_balance, None);
+        let samples = [
+            [0, 0, 0],
+            [16383; 3],
+            [4096; 3],
+            [8192, 2048, 2048],
+            [123, 4567, 8910],
+        ];
+        // The gains (R, G, B) an auto white-balance shot programs.
+        let gains = |r: u32, g: u32, b: u32| {
+            let mut words = tone.clone();
+            words.insert(0x088, g << 16 | r);
+            words.insert(0x08c, b);
+            words
+        };
+        let reference = [9149, 4822, 9309];
+        let shot = gains(9149, 4822, 9309);
+        let same = plain.clone().with_white_balance(&shot, reference).unwrap();
+        assert_eq!(same.white_balance, Some([4096; 3]));
+        for s in samples {
+            assert_eq!(same.pixel(s), plain.pixel(s));
+        }
+        // Gains not all programmed: the stage is left out.
+        assert_eq!(
+            plain.clone().with_white_balance(&tone, reference).unwrap(),
+            plain
+        );
+        let partial = gains(9149, 4822, 0);
+        assert_eq!(
+            plain
+                .clone()
+                .with_white_balance(&partial, reference)
+                .unwrap(),
+            plain
+        );
+        assert!(
+            plain
+                .clone()
+                .with_white_balance(&shot, [9149, 0, 9309])
+                .is_err()
+        );
+        // Red gain doubled at the same green, blue gain halved: factors 2 and
+        // 1/2 on the linear levels, before the matrix.
+        let warm = gains(2 * 9149, 4822, 9309 / 2 + 1);
+        let tinted = plain.clone().with_white_balance(&warm, reference).unwrap();
+        // 9309 / 2 + 1 = 4655: 4655 x 4096 / 9309 = 2048 (rounded down).
+        assert_eq!(tinted.white_balance, Some([8192, 4096, 2048]));
+        assert_eq!(tinted.pixel([2048, 4096, 8192]), plain.pixel([4096; 3]));
+        assert_ne!(tinted.pixel([4096; 3]), plain.pixel([4096; 3]));
+        // A common scale of all three gains changes nothing.
+        let scaled = gains(2 * 9149, 2 * 4822, 2 * 9309);
+        let scaled = plain.clone().with_white_balance(&scaled, reference);
+        assert_eq!(scaled.unwrap().white_balance, Some([4096; 3]));
+        // Levels clip at full scale: a doubled red saturates like full red.
+        assert_eq!(tinted.pixel([16383, 0, 0]), tinted.pixel([8192, 0, 0]));
+        // The incandescent preset's gains (R lower, B higher) cool a grey:
+        // Cb above, Cr below the neutral 128.
+        let bulb = gains(5652, 4822, 13013);
+        let bulb = plain.clone().with_white_balance(&bulb, reference).unwrap();
+        let [_, cb, cr] = bulb.pixel([4096; 3]);
+        assert!(cb > 128 && cr < 128, "{cb} {cr}");
+    }
+
+    #[test]
     fn a_uniform_grey_develops_neutral_through_the_firmware_color() {
         let (tone, ycbcr) = firmware_units();
         let color = FirmwareColor::from_words(&tone, &ycbcr).unwrap();
@@ -844,6 +1051,143 @@ pub(crate) mod tests {
         let declared = develop(&raw, stride, lines, width, (2, 2), None).unwrap();
         assert_ne!(declared, out);
         assert!(develop_firmware(&raw, stride, lines, width + 8, (2, 2), &color).is_err());
+    }
+
+    #[test]
+    fn the_chroma_matrix_follows_its_switch_keeps_greys_and_luma_and_greys_monochrome() {
+        let (tone, ycbcr) = firmware_units();
+        let plain = FirmwareColor::from_words(&tone, &ycbcr).unwrap();
+        assert_eq!(plain.chroma, None);
+        let inputs = [
+            [0; 3],
+            [16383; 3],
+            [4096; 3],
+            [8192, 2048, 2048],
+            [2048, 2048, 8192],
+            [500, 900, 300],
+            [16383, 9000, 12000],
+        ];
+        let halves = |lo: i32, hi: i32| (lo as u32 & 0x1fff) | (hi as u32 & 0x1fff) << 16;
+        let words = |switches: u32, m: [[i32; 2]; 2]| {
+            let mut words = ycbcr.clone();
+            words.insert(0x200, switches);
+            words.insert(0x238, halves(m[0][0], m[0][1]));
+            words.insert(0x23c, halves(m[1][1], m[1][0]));
+            words
+        };
+        // PROVIA, as X-T3 5.11 programs it for a still (switches 0x30001515,
+        // bit 4 on).
+        let provia = [[1109, -31], [111, 1454]];
+        let on = words(0x3000_1515, provia);
+        // The switch not programmed or off, or the identity: the stage is
+        // left out.
+        let mut unswitched = on.clone();
+        unswitched.remove(&0x200);
+        assert_eq!(plain.clone().with_chroma_matrix(&unswitched), plain);
+        assert_eq!(
+            plain
+                .clone()
+                .with_chroma_matrix(&words(0x3000_1505, provia)),
+            plain
+        );
+        let identity = words(0x3000_1515, [[1024, 0], [0, 1024]]);
+        assert_eq!(plain.clone().with_chroma_matrix(&identity), plain);
+        // A word the page does not hold reads as zero.
+        let mut half = on.clone();
+        half.remove(&0x23c);
+        let half = plain.clone().with_chroma_matrix(&half);
+        assert_eq!(half.chroma, Some([[1109, -31], [0, 0]]));
+        // Switched on: the signed halves decode, own gain low, cross term
+        // high.
+        let color = plain.clone().with_chroma_matrix(&on);
+        assert_eq!(color.chroma, Some(provia));
+        // Luma unchanged, centred chroma through the matrix; a grey stays
+        // grey.
+        for x in inputs {
+            let p = plain.pixel(x);
+            let (cb, cr) = (p[1] - 128, p[2] - 128);
+            let row = |k: [i32; 2]| ((k[0] * cb + k[1] * cr + 512) >> 10) + 128;
+            assert_eq!(color.pixel(x), [p[0], row([1109, -31]), row([111, 1454])]);
+        }
+        assert_eq!(color.pixel([4096; 3])[1..], [128, 128]);
+        // PROVIA's gains above 1024 saturate: a red's Cr moves away from 128.
+        let red = [8192, 2048, 2048];
+        let (p, q) = (plain.pixel(red), color.pixel(red));
+        assert!(q[2] > p[2] && p[2] > 128, "{p:?} {q:?}");
+        // A monochrome film's zero matrix, written or not held (the switch
+        // on, no matrix words): every chroma neutral, luma kept.
+        let zero = plain
+            .clone()
+            .with_chroma_matrix(&words(0x3000_1515, [[0; 2]; 2]));
+        let unheld = plain.clone().with_chroma_matrix(&ycbcr);
+        assert_eq!(unheld, zero);
+        for x in inputs {
+            let p = plain.pixel(x);
+            assert_eq!(zero.pixel(x), [p[0], 128, 128]);
+        }
+    }
+
+    #[test]
+    fn the_luma_bands_keep_the_off_state_and_follow_the_provia_law() {
+        let (tone, mut ycbcr) = firmware_units();
+        let plain = FirmwareColor::from_words(&tone, &ycbcr).unwrap();
+        assert_eq!(plain.luma_bands, None);
+        let inputs = [
+            [0; 3],
+            [16383; 3],
+            [4096; 3],
+            [8192, 2048, 2048],
+            [2048, 2048, 8192],
+            [500, 900, 300],
+            [16383, 9000, 12000],
+        ];
+        let band = |slope: i32, gain: u32| (slope as u32 & 0x7ff) | gain << 16;
+        // Not programmed (five zero gains): the stage is left out.
+        assert_eq!(plain.clone().with_luma_bands(&ycbcr), plain);
+        // Off, as the firmware programs it (bounds 0, slopes 0, gains
+        // 0x100): read, and no pixel changes.
+        ycbcr.insert(0x258, 0);
+        for i in 0..5 {
+            ycbcr.insert(0x25c + 4 * i, band(0, 0x100));
+        }
+        let off = plain.clone().with_luma_bands(&ycbcr);
+        assert!(off.luma_bands.is_some());
+        for x in inputs {
+            assert_eq!(off.pixel(x), plain.pixel(x));
+        }
+        // PROVIA, as X-T3 5.11 programs it for a still.
+        ycbcr.insert(0x258, 64 | 128 << 8 | 192 << 16 | 230 << 24);
+        let provia = [(128, 208), (64, 224), (0, 256), (-64, 304), (-256, 476)];
+        for (i, (slope, gain)) in provia.into_iter().enumerate() {
+            ycbcr.insert(0x25c + 4 * i as u64, band(slope, gain));
+        }
+        let provia = plain.clone().with_luma_bands(&ycbcr);
+        let (bounds, _) = provia.luma_bands.unwrap();
+        assert_eq!(bounds, [64, 128, 192, 230]);
+        let f = |y: i32| provia.luma_gain(y).unwrap();
+        // Lower saturation in the darks and the whites, none in the
+        // midtones; Y outside 0..255 takes the end bands.
+        assert_eq!(
+            [-9, 0, 64, 128, 192, 229, 230, 255, 300].map(f),
+            [208, 208, 240, 256, 256, 246, 246, 221, 221]
+        );
+        // Continuous at every bound, to one step.
+        for b in bounds {
+            assert!((f(b) - f(b - 1)).abs() <= 1, "bound {b}");
+        }
+        // Luma unchanged, centred chroma scaled; a grey stays grey.
+        for x in inputs {
+            let p = plain.pixel(x);
+            let k = f(p[0]);
+            let scaled = |c: i32| (((c - 128) * k + 128) >> 8) + 128;
+            assert_eq!(provia.pixel(x), [p[0], scaled(p[1]), scaled(p[2])]);
+        }
+        assert_eq!(provia.pixel([4096; 3])[1..], [128, 128]);
+        // A dark red loses saturation.
+        let dark = [1024, 256, 256];
+        let (p, q) = (plain.pixel(dark), provia.pixel(dark));
+        assert!(p[0] < 64 && p[2] > 128, "{p:?}");
+        assert!(q[2] < p[2] && q[0] == p[0], "{p:?} {q:?}");
     }
 
     /// drm_fourcc.h's layout: Y0 1, Cb 5, Y1 2, Y2 3, Cr 6, Y3 4.

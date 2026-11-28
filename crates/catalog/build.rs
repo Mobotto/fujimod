@@ -25,6 +25,7 @@ fn main() {
     let root = manifest.join("../..");
     let catalog = root.join("catalog");
     let layers = [
+        ("ip", "Ip"),
         ("soc", "Soc"),
         ("parts", "Part"),
         ("bodies", "Body"),
@@ -42,11 +43,13 @@ fn main() {
     let browser = env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("emscripten");
     // Stream the JSON records from one compressed frame in the browser build.
     let mut packed = browser.then(|| {
-        let file = fs::File::create(out.join("bundled_catalog.zst")).expect("create packed catalog");
+        let file =
+            fs::File::create(out.join("bundled_catalog.zst")).expect("create packed catalog");
         zstd::stream::write::Encoder::new(file, 9).expect("start packed catalog")
     });
     let document_type = if browser { "usize" } else { "&str" };
-    let mut source = format!("const BUNDLED_CATALOG: &[(ReferenceKind, &str, {document_type})] = &[\n");
+    let mut source =
+        format!("const BUNDLED_CATALOG: &[(ReferenceKind, &str, {document_type})] = &[\n");
     for path in files {
         let Some(layer) = path.strip_prefix(&catalog).ok().and_then(|relative| {
             relative
@@ -63,6 +66,10 @@ fn main() {
             .file_name()
             .and_then(|name| name.to_str())
             .unwrap_or_default();
+        // Hand-authored locator inputs are not catalog documents.
+        if name == "osd-anchors.json" {
+            continue;
+        }
         let kind = match (*kind, name) {
             ("Body", "controls.json") => "PhysicalControls",
             ("Firmware", "control-ids.generated.json") => "ControlIds",
@@ -70,9 +77,13 @@ fn main() {
             ("Firmware", "ui-scene-names.generated.json") => "UiSceneNames",
             ("Firmware", "ui-setting-names.generated.json") => "UiSettingNames",
             ("Firmware", "ui-event-codes.generated.json") => "UiEventCodes",
+            ("Firmware", "osd-items.generated.json") => "OsdItems",
+            ("Firmware", "stock-artwork-colors.generated.json") => "StockArtworkColors",
             ("Firmware", "bulk.generated.json") => "Bulk",
             ("Firmware", "sd-boot-v2-autostart.generated.json") => "NandBoot",
             ("Firmware", "boot-patch.generated.json") => "BootPatch",
+            ("Firmware", "rom-start.generated.json") => "RomStart",
+            ("BootRom", name) if name.ends_with(".nand-boot.generated.json") => "NandBootRom",
             ("BootRom", _) => "BootRom",
             ("Firmware", "card-files.generated.json") => "CardFiles",
             ("Firmware", "execution.generated.json") => "Execution",
@@ -81,8 +92,22 @@ fn main() {
             ("Firmware", "settings.generated.json") => "Settings",
             ("Firmware", "flash.generated.json") => "Flash",
             ("Firmware", "state.generated.json") => "State",
+            ("Firmware", "service-workflow.generated.json") => "Workflow",
             ("Body", "body.json") | ("Firmware", "firmware.json") => kind,
             ("Body" | "Firmware", _) => panic!("unknown catalog document {}", path.display()),
+            ("Soc", "soc.json") => kind,
+            ("Soc", _)
+                if path
+                    .parent()
+                    .and_then(|parent| parent.file_name())
+                    .and_then(|name| name.to_str())
+                    == Some("blocks") =>
+            {
+                "SocBlock"
+            }
+            // Generated evidence beside a processor's records is not a
+            // reference document; readers take it from disk directly.
+            ("Soc", _) => continue,
             _ => kind,
         };
         let relative = path
@@ -97,7 +122,9 @@ fn main() {
         } else {
             format!("include_str!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/../../{include}\"))")
         };
-        source.push_str(&format!("    (ReferenceKind::{kind}, {label:?}, {document}),\n"));
+        source.push_str(&format!(
+            "    (ReferenceKind::{kind}, {label:?}, {document}),\n"
+        ));
         println!("cargo:rerun-if-changed={}", path.display());
     }
     source.push_str("];\n");

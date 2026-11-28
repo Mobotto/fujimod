@@ -4,15 +4,146 @@
   "id": "xm5",
   "soc_id": "xp5",
   "dram_bytes": 1744830464,
-  "nand": null,
-  "sensor": null,
-  "lens": null,
-  "display": null,
-  "microcontroller": null,
-  "power_control": null,
-  "card_slot": null,
-  "control_bus_chips": [],
-  "connections": [],
-  "parts": [],
-  "wiring": []
+  "hardware": {
+    "profiles": {
+      "xm5": {
+        "dram_basis": "Catalog extent of the X-M5 body; installed capacity is unmeasured.",
+        "limits": []
+      }
+    },
+    "serial_attachments": [
+      {
+        "part_id": "power-controller",
+        "controller_id": "spi8",
+        "connection_id": "power-controller-bus",
+        "select_connection_id": "power-controller-select"
+      },
+      {
+        "part_id": "serial-command-8-mode3",
+        "controller_id": "serial",
+        "connection_id": "serial-command-8-mode3-serial-bus",
+        "select_connection_id": "serial-command-8-mode3-serial-select"
+      }
+    ],
+    "gpio_feedback": [
+      {
+        "output_connection_id": "sensor-power-enable",
+        "input_connection_id": "sensor-power-sense"
+      }
+    ],
+    "thermal_connection_ids": [
+      "thermal-0"
+    ],
+    "bus_drain": [
+      {
+        "address": 1744830464,
+        "processor_ids": [
+          "core0",
+          "core1",
+          "core2",
+          "core3"
+        ],
+        "basis": "Provisional: the first address past the body's 1664 MiB DRAM catalog extent; the first strict boot stop names the stock drain read."
+      }
+    ]
+  },
+  "connections": [
+    {
+      "id": "power-controller-bus",
+      "kind": "power-control"
+    },
+    {
+      "id": "power-controller-select",
+      "kind": "power-control",
+      "signals": [
+        {
+          "kind": "gpio",
+          "port": 15,
+          "pin": 15,
+          "active_level": true
+        }
+      ]
+    },
+    {
+      "id": "sensor-power-enable",
+      "kind": "sensor",
+      "signals": [
+        {
+          "kind": "gpio",
+          "port": 4,
+          "pin": 4,
+          "active_level": true
+        }
+      ]
+    },
+    {
+      "id": "sensor-power-sense",
+      "kind": "sensor",
+      "signals": [
+        {
+          "kind": "gpio",
+          "port": 4,
+          "pin": 4,
+          "active_level": true
+        }
+      ]
+    },
+    {
+      "id": "thermal-0",
+      "kind": "control",
+      "signals": [
+        {
+          "kind": "adc",
+          "channel": 0
+        }
+      ]
+    },
+    {
+      "id": "serial-command-8-mode3-serial-bus",
+      "kind": "control"
+    },
+    {
+      "id": "serial-command-8-mode3-serial-select",
+      "kind": "control",
+      "signals": [
+        {
+          "kind": "gpio",
+          "port": 11,
+          "pin": 3,
+          "active_level": false
+        }
+      ]
+    }
+  ],
+  "parts": [
+    "power-controller",
+    "winbond-w35n01jw",
+    "control-bus-device-66",
+    "control-bus-device-68",
+    "serial-command-8-mode3"
+  ],
+  "wiring": [
+    {
+      "source_id": "spi8",
+      "target_id": "power-controller",
+      "signal": "serial_data"
+    },
+    {
+      "source_id": "flash",
+      "target_id": "winbond-w35n01jw",
+      "signal": "storage"
+    },
+    {
+      "source_id": "i2c1",
+      "target_id": "control-bus-device-66",
+      "signal": "serial_data",
+      "address": 102
+    },
+    {
+      "source_id": "i2c1",
+      "target_id": "control-bus-device-68",
+      "signal": "serial_data",
+      "address": 104
+    }
+  ]
 }

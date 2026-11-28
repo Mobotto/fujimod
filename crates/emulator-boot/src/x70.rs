@@ -8,12 +8,13 @@ use fujimod_catalog::reference::{
     ConnectionSignal, ControlBusChip, LensProtocol, Part, PartModel, ResolvedSelection,
     SensorRadiometry, SocBlock, SocBlockKind,
 };
+use fujimod_catalog::soc::BlockDevice;
+use fujimod_catalog_configuration::DEFAULT_CLOCK_SECONDS_2000;
 use fujimod_catalog_configuration::{
     Exr2RunInputs, Exr2RunScene, RunBrowserCamera, RunConfiguration, RunPurpose, RunStart,
 };
-use fujimod_emulator_exr2_plan::{BootEntry, Model, Node, Plan, WireKind};
 use fujimod_emulator_devices::{graph::Mapping as DeviceMapping, parts::pins::Pin};
-use fujimod_catalog_configuration::DEFAULT_CLOCK_SECONDS_2000;
+use fujimod_emulator_exr2_plan::{BootEntry, Model, Node, Plan, WireKind};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -536,33 +537,41 @@ fn irq(
     source_block: &str,
     output_id: &str,
 ) -> Result<Value, String> {
-    let mut routes = selection.soc.interrupts.iter().filter(|route| {
-        route.source_block == source_block && route.output_id.as_deref() == Some(output_id)
-    });
-    let route = routes.next().ok_or_else(|| {
+    let block = block(selection, source_block)?;
+    let mut interrupts = block
+        .interrupts
+        .iter()
+        .filter(|interrupt| interrupt.output == output_id);
+    let interrupt = interrupts.next().ok_or_else(|| {
         format!(
             "SoC {} has no {source_block} interrupt output {output_id}",
             selection.soc.id
         )
     })?;
-    if routes.next().is_some() {
+    if interrupts.next().is_some() {
         return Err(format!(
             "SoC {} has ambiguous {source_block} interrupt output {output_id}",
             selection.soc.id
         ));
     }
+    let route_core = interrupt.core.as_ref().ok_or_else(|| {
+        format!(
+            "SoC {} {source_block} interrupt output {output_id} has no fixed core",
+            selection.soc.id
+        )
+    })?;
     let core = selection
         .soc
         .processors
         .iter()
-        .position(|processor| processor.id == route.core)
+        .position(|processor| processor.id == *route_core)
         .ok_or_else(|| {
             format!(
                 "interrupt output {output_id} targets absent core {}",
-                route.core
+                route_core
             )
         })?;
-    Ok(json!({"Core":{"core":core,"line":route.line}}))
+    Ok(json!({"Core":{"core":core,"line":interrupt.line}}))
 }
 
 fn apply_interrupts(
@@ -678,7 +687,7 @@ fn apply_interrupts(
         "sd" => recipe["irq"] = irq(selection, "sdhci-card-0", "host")?,
         "companion" => {
             recipe["options"]["irq"] =
-                json!(irq(selection, "companion-fe80", "processing")?["Core"]["line"]);
+                json!(irq(selection, "peripheral-window-fe318000", "processing")?["Core"]["line"]);
         }
         "image_input" => {
             recipe["phase_irqs"] = json!([
@@ -1112,7 +1121,7 @@ fn apply_body_facts(
                 "gpio":"serial_gpio",
                 "endpoint":{"kind":"registers","options":{
                     "registers":[[*status,0]],"readable":true,
-                    "status_registers":[*status],"clock":null}}
+                    "status_registers":[*status]}}
             }));
             if lens.route.endpoint_id != lens.part_id {
                 return Err("X70 lens route endpoint differs from installed part".into());
@@ -1786,6 +1795,122 @@ fn gpio_levels(
     Ok((levels, output_values))
 }
 
+/// The body hardware profile a run selects, if it selects one.
+fn hardware_profiles<'a>(
+    selection: &'a ResolvedSelection,
+    configuration: &RunConfiguration,
+) -> Option<&'a fujimod_catalog::profiles::BodyProfile> {
+    let choice = configuration.preset.as_ref()?.hardware_selection.as_ref()?;
+    selection
+        .body
+        .hardware
+        .as_ref()?
+        .profiles
+        .get(&choice.body_profile_id)
+}
+
+/// A connected cable with selected hardware profiles: the USB endpoint engine
+/// (layout from the body profile, interrupt lines from the SoC profile) and
+/// the secondary bus's cable-powered register replies.
+fn apply_connected_usb(
+    recipe: &mut Value,
+    name: &str,
+    selection: &ResolvedSelection,
+    body: &fujimod_catalog::profiles::BodyProfile,
+) -> Result<(), String> {
+    /// The largest single endpoint DMA the controller model accepts.
+    const DMA_LIMIT: u32 = 1 << 20;
+    let controllers = body.controllers.as_ref();
+    match name {
+        "usb" => {
+            let layout = controllers.and_then(|controllers| controllers.usb.as_ref());
+            let registers = usb_interrupt_lines(&selection.soc);
+            let (Some(layout), Some((irq, dma_irq))) = (layout, registers) else {
+                return Ok(());
+            };
+            let pairs = |rows: &[Vec<u64>]| -> Result<Vec<(u8, u32)>, String> {
+                rows.iter()
+                    .map(|row| match row.as_slice() {
+                        [address, port] => Ok((
+                            u8::try_from(*address).map_err(|e| e.to_string())?,
+                            u32::try_from(*port).map_err(|e| e.to_string())?,
+                        )),
+                        _ => Err("USB endpoint rows are address and port pairs".into()),
+                    })
+                    .collect()
+            };
+            recipe["options"]["endpoints"] = json!({
+                "transfer_ticks": layout.transfer_ticks,
+                "packet_bytes": layout.packet_bytes,
+                "dma_limit": DMA_LIMIT,
+                "out_endpoints": pairs(&layout.out_endpoints)?,
+                "in_endpoints": pairs(&layout.in_endpoints)?,
+            });
+            recipe["endpoints"] = json!({
+                "irq": {"Core": {"core": 0, "line": irq}},
+                "dma_irq": {"Core": {"core": 0, "line": dma_irq}},
+                "ram_bytes": selection
+                    .body
+                    .dram_bytes
+                    .ok_or("X70 USB endpoints need the installed DRAM size")?,
+            });
+        }
+        "control_bus1" => {
+            let Some(bus) = controllers.and_then(|controllers| controllers.control_bus1.as_ref())
+            else {
+                return Ok(());
+            };
+            let replies = &bus.replies;
+            let prefixes = replies
+                .pwic_read_prefixes
+                .iter()
+                .map(|(register, hex)| {
+                    let bytes = (0..hex.len())
+                        .step_by(2)
+                        .map(|at| {
+                            hex.get(at..at + 2)
+                                .and_then(|pair| u8::from_str_radix(pair, 16).ok())
+                                .ok_or_else(|| format!("PWIC read prefix {hex} is not hex bytes"))
+                        })
+                        .collect::<Result<Vec<u8>, String>>()?;
+                    Ok(json!([register, bytes]))
+                })
+                .collect::<Result<Vec<Value>, String>>()?;
+            recipe["options"]["profile"] = json!(bus.profile);
+            recipe["options"]["transfer_ticks"] = json!(bus.transfer_ticks);
+            let parts = &mut recipe["options"]["parts"];
+            parts["register_address"] = json!(replies.register_address);
+            parts["pwic_address"] = json!(replies.pwic_address);
+            parts["register_modes"] = json!(replies.register_modes);
+            parts["pwic_modes"] = json!(replies.pwic_modes);
+            parts["register_values"] = json!(replies.register_values);
+            parts["register_masks"] = json!(replies.register_write_masks);
+            parts["pwic_values"] = json!(replies.pwic_values);
+            parts["pwic_masks"] = json!(replies.pwic_write_masks);
+            parts["pwic_read_prefixes"] = json!(prefixes);
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// The SoC's USB core interrupt lines: the endpoint engine's `device` output
+/// and the DMA controller's `host` output.
+fn usb_interrupt_lines(soc: &fujimod_catalog::reference::Soc) -> Option<(u32, u32)> {
+    let block = soc
+        .blocks
+        .iter()
+        .find(|block| matches!(block.device, Some(BlockDevice::Usb { .. })))?;
+    let line = |output: &str| {
+        block
+            .interrupts
+            .iter()
+            .find(|item| item.output == output)
+            .map(|item| item.line)
+    };
+    Some((line("device")?, line("host")?))
+}
+
 fn apply_run_inputs(
     recipe: &mut Value,
     name: &str,
@@ -2003,38 +2128,6 @@ fn apply_run_inputs(
     Ok(())
 }
 
-fn scene(selection: &ResolvedSelection, scene: &Exr2RunScene) -> Result<Value, String> {
-    let nand = selection.body.nand.ok_or("X70 body has no NAND geometry")?;
-    let image = &scene.images.live_image;
-    let statistics = scene
-        .statistics
-        .live_statistics
-        .iter()
-        .map(|span| json!({"destination":span.destination,"offset":span.offset,"asset":span.asset}))
-        .collect::<Vec<_>>();
-    Ok(json!({
-        "images": { "live_image": {
-            "width": image.width,
-            "height": image.height,
-            "stride": image.stride,
-            "asset": image.asset,
-        }},
-        "statistics": { "live_statistics": statistics },
-        "nands": { "nand": {
-            "kind": "raw",
-            "options": {
-                "bytes": nand.bytes,
-                "page_bytes": nand.page_bytes,
-                "pages_per_block": nand.pages_per_block,
-                "spare_bytes": nand.spare_bytes,
-            },
-            "base": "nand_base",
-            "overlays": [],
-            "spare": [],
-        }},
-    }))
-}
-
 /// Build the closed EXR II plan from a resolved X70 identity and its run inputs.
 pub(super) fn assemble(
     selection: &ResolvedSelection,
@@ -2109,6 +2202,20 @@ pub(super) fn assemble(
             };
             recipe["options"]["backend"] = json!(selected);
         }
+        // An external face result profile replaces the passive detector bank
+        // with explicitly supplied results, as the host factory's scene does.
+        if rule.name == "face_detector"
+            && let Some(profile) = configuration
+                .preset
+                .as_ref()
+                .and_then(|p| p.factory_options.face_result_profile.as_ref())
+        {
+            recipe = json!({
+                "kind": "face-results",
+                "profile": profile,
+                "routes": "imaging_routes",
+            });
+        }
         apply_soc_blocks(&mut recipe, rule, selection)?;
         apply_body_facts(
             &mut recipe,
@@ -2131,6 +2238,11 @@ pub(super) fn assemble(
             scene_input,
             browser.is_some(),
         )?;
+        if inputs.usb.connected
+            && let Some(body) = hardware_profiles(selection, configuration)
+        {
+            apply_connected_usb(&mut recipe, rule.name, selection, body)?;
+        }
         if rule.name == "statistics"
             && let Some(ticks) = configuration
                 .preset
@@ -2221,7 +2333,7 @@ pub(super) fn assemble(
         plan_value["wires"]["sensor_frame_period"] = json!("frame-period");
         plan_value["wires"]["sensor_statistics_grid"] = json!("image-grid");
     }
-    let mut scene_value = scene(selection, scene_input)?;
+    let mut scene_value = super::exr2::scene(selection, scene_input)?;
     if let Some(browser) = browser {
         scene_value["files"] = json!({"virtual_card_files": {}});
         let frames = &browser.sensor.frames;

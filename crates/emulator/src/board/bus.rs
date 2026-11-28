@@ -337,7 +337,9 @@ impl Bus {
         if let Some(before) = before {
             let device = &self.windows[id].device;
             let changed = match before {
-                Publication::Generation(generation) => device.publication_generation() != Some(generation),
+                Publication::Generation(generation) => {
+                    device.publication_generation() != Some(generation)
+                }
                 Publication::State(state) => device.save() != state,
             };
             if changed && let Some(stops) = &self.continuation {
@@ -750,6 +752,85 @@ impl Bus {
         }
         result
     }
+    /// The register supplied the value at the settled bus tick. Its ordinary
+    /// access would still wake dependent devices and refresh their deadlines.
+    pub(super) fn finish_published_read(
+        &mut self,
+        host: &mut dyn Host,
+        address: u64,
+        size: u8,
+    ) -> Result<(), String> {
+        let source = self
+            .window_at(address, size)
+            .ok_or("published MMIO mapping disappeared")?;
+        self.touch(source);
+        self.wake_dependents(host, source)
+    }
+    /// Whether repeated reads of this register in a poll loop may be left
+    /// out (`Device::poll_stable`). Never while accesses are logged or outside
+    /// strict mode.
+    pub fn poll_stable(&self, address: u64, size: u8) -> bool {
+        self.transactions.is_none()
+            && self.mode == Mode::Strict
+            && self
+                .window_at(address, size)
+                .is_some_and(|id| self.windows[id].device.poll_stable(address, size))
+    }
+    /// The model that answers an access, as `dispatch` finds it.
+    /// The device whose window answers every read of the 4 KiB page at
+    /// `page` and offers it for execution (`ExecuteInPlace`), with its epoch.
+    pub fn execute_in_place(&self, page: u64) -> Option<(usize, u64)> {
+        let id = self.window_at(page, 4)?;
+        self.windows[id]
+            .mappings
+            .iter()
+            .any(|m| page >= m.base && page + 0x1000 <= m.base + m.size)
+            .then_some(())?;
+        Some((id, self.execute_in_place_epoch(id)?))
+    }
+    /// The current epoch of an execute-in-place device.
+    pub fn execute_in_place_epoch(&self, id: usize) -> Option<u64> {
+        Some(self.windows.get(id)?.device.execute_in_place()?.epoch())
+    }
+    fn window_at(&self, address: u64, size: u8) -> Option<usize> {
+        let end = address.checked_add(size as u64)?;
+        self.pages.get(&(address >> 20)).and_then(|pages| {
+            pages[((address >> 12) & 255) as usize]
+                .iter()
+                .copied()
+                .find(|&id| {
+                    self.windows[id]
+                        .mappings
+                        .iter()
+                        .any(|m| address >= m.base && end <= m.base + m.size)
+                })
+        })
+    }
+    /// A poll loop fast-forward left `count` reads of a `poll_stable`
+    /// register out. Each would have run a wake pass that finds no dependent
+    /// due and marks the model and its dependents with a new generation.
+    /// Keep those marks as the reads would have left them, so a checkpoint
+    /// taken afterwards holds the same bytes.
+    pub fn left_out_reads(&mut self, address: u64, size: u8, count: u64) {
+        let Some(source) = self.window_at(address, size) else {
+            return;
+        };
+        if count == 0 {
+            return;
+        }
+        let (generation, wrapped) = self.wake_generation.overflowing_add(count);
+        self.wake_generation = generation;
+        if wrapped || generation == 0 {
+            // The pass that wraps clears every mark and starts again at one.
+            self.visited.fill(0);
+            self.wake_generation = generation.wrapping_add(1);
+        }
+        self.visited[source] = self.wake_generation;
+        for index in 0..self.dependents[source].len() {
+            let id = self.dependents[source][index];
+            self.visited[id] = self.wake_generation;
+        }
+    }
     fn dispatch(
         &mut self,
         host: &mut dyn Host,
@@ -783,7 +864,24 @@ impl Bus {
         let mut supported = false;
         let mut reason = None;
         let mut continuation = None;
+        let mut posted = Vec::new();
         if let Some(id) = index {
+            if self.mode == Mode::Strict
+                && value.is_none()
+                && let Some(result) =
+                    self.windows[id]
+                        .device
+                        .read_without_advance(address, size, host.now())
+            {
+                let started = fujimod_perf::device(
+                    u16::try_from(id).unwrap_or(u16::MAX),
+                    self.windows[id].device.name(),
+                    fujimod_perf::DevicePhase::AdvanceRead,
+                );
+                drop(started);
+                self.wake_dependents(host, id)?;
+                return Ok(result & mask);
+            }
             let publication = self.publication_before(id);
             let started = fujimod_perf::device(
                 u16::try_from(id).unwrap_or(u16::MAX),
@@ -820,12 +918,16 @@ impl Bus {
                 if !supported {
                     reason = cx.refusal().map(String::from);
                 }
+                posted = cx.take_posted_writes();
                 drop(cx);
                 if !supported && self.mode == Mode::Discovery {
                     phase = "continuation";
                     let mut cx = Cx::new(host, cpu, pc, id);
                     continuation =
                         device.discovery_access(&mut cx, address, size, value.map(|v| v & mask));
+                    if !cx.take_posted_writes().is_empty() {
+                        cx.fail("a discovery continuation cannot issue bus-master MMIO writes");
+                    }
                     if !Self::outcome(&mut cx)? {
                         reason = Some(format!(
                             "{}; continuation refused: {}",
@@ -863,6 +965,9 @@ impl Bus {
             };
             if supported || continuation.is_some() {
                 self.wake_dependents(host, id)?;
+            }
+            if supported {
+                self.perform_posted(host, pc, posted)?;
             }
         }
         if !supported {
@@ -940,6 +1045,7 @@ impl Bus {
         } else if due {
             w.device.advance(&mut cx);
         }
+        let posted = cx.take_posted_writes();
         // Keep the device's stated reason for an unmodeled event or deadline.
         let detail = cx.take_refusal();
         let outcome = if cx.is_unmodeled() {
@@ -965,19 +1071,38 @@ impl Bus {
                     value: token,
                     message: String::new(),
                 },
-                outcome
-                    .err()
-                    .unwrap_or_else(|| {
-                        format!(
-                            "device event is unmodeled in {} (token {token:?}): {}",
-                            self.windows[device].device.name(),
-                            detail.as_deref().unwrap_or("no reason given")
-                        )
-                    }),
+                outcome.err().unwrap_or_else(|| {
+                    format!(
+                        "device event is unmodeled in {} (token {token:?}): {}",
+                        self.windows[device].device.name(),
+                        detail.as_deref().unwrap_or("no reason given")
+                    )
+                }),
             )?;
             return Ok(());
         }
-        self.wake_dependents(host, device)
+        self.wake_dependents(host, device)?;
+        self.perform_posted(host, 0, posted)
+    }
+    /// Bus-master MMIO writes a device queued with `Cx::post_mmio_write`, performed in
+    /// order as host-side accesses (CPU `usize::MAX`, the causing PC when known).
+    fn perform_posted(
+        &mut self,
+        host: &mut dyn Host,
+        pc: u64,
+        posted: Vec<fujimod_emulator_devices::PostedWrite>,
+    ) -> Result<(), String> {
+        for write in posted {
+            self.access(
+                host,
+                usize::MAX,
+                pc,
+                write.address,
+                write.size,
+                Some(write.value),
+            )?;
+        }
+        Ok(())
     }
     pub fn take_host_requests(&mut self) -> Vec<(usize, HostRequest)> {
         self.windows
@@ -1012,6 +1137,9 @@ impl Bus {
         let result = self.windows[device]
             .device
             .complete_host_request(&mut cx, id, result);
+        if !cx.take_posted_writes().is_empty() {
+            cx.fail("a host request completion cannot issue bus-master MMIO writes");
+        }
         let outcome = Self::outcome(&mut cx);
         drop(cx);
         self.publication_after(device, publication);
@@ -1051,6 +1179,9 @@ impl Bus {
                         fujimod_perf::DevicePhase::Dependency,
                     );
                     self.windows[id].device.advance(&mut cx);
+                    if !cx.take_posted_writes().is_empty() {
+                        cx.fail("a dependency wakeup cannot issue bus-master MMIO writes");
+                    }
                     let outcome = Self::outcome(&mut cx);
                     drop(cx);
                     drop(started);
@@ -1212,7 +1343,9 @@ mod tests {
             fn save(&self) -> Value {
                 panic!("discarded diagnostic allocation")
             }
-            fn checkpoint(&self) -> Result<fujimod_emulator_devices::checkpoint::Checkpoint, String> {
+            fn checkpoint(
+                &self,
+            ) -> Result<fujimod_emulator_devices::checkpoint::Checkpoint, String> {
                 fujimod_emulator_devices::checkpoint::Checkpoint::encode(
                     "complete",
                     &json!({"payload":[1,2,3],"pending":7}),
@@ -1270,6 +1403,53 @@ mod tests {
         fn write(&mut self, _: &mut Cx<'_>, _: u64, _: u8, value: u64) {
             self.0 = value;
         }
+    }
+
+    /// A bus master that, on any write, queues two writes to another window.
+    struct Master;
+    impl Device for Master {
+        fn name(&self) -> &'static str {
+            "master"
+        }
+        fn read(&mut self, _: &mut Cx<'_>, _: u64, _: u8) -> u64 {
+            0
+        }
+        fn write(&mut self, cx: &mut Cx<'_>, _: u64, _: u8, value: u64) {
+            cx.post_mmio_write(0x2000, 4, value);
+            cx.post_mmio_write(0x2000, 4, value + 1);
+        }
+    }
+
+    #[test]
+    fn posted_mmio_writes_reach_their_target_in_order_after_the_access() {
+        let mut bus = Bus::new(Mode::Strict);
+        bus.register(0x1000, 4, Box::new(Master)).unwrap();
+        let target = bus.register(0x2000, 4, Box::new(Register(0))).unwrap();
+        bus.observe_transactions(Some(8));
+        bus.access(&mut Services, 0, 0x40, 0x1000, 4, Some(5))
+            .unwrap();
+        assert_eq!(bus.device::<Register>(target).unwrap().0, 6);
+        let (rows, _) = bus.transactions();
+        let order: Vec<_> = rows.iter().map(|t| (t.cpu, t.address, t.value)).collect();
+        // The nested writes complete before the causing access is logged.
+        assert_eq!(
+            order,
+            [
+                (usize::MAX, 0x2000, 5),
+                (usize::MAX, 0x2000, 6),
+                (0, 0x1000, 5)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_posted_write_to_an_unowned_address_stops_strict_execution() {
+        let mut bus = Bus::new(Mode::Strict);
+        bus.register(0x1000, 4, Box::new(Master)).unwrap();
+        let error = bus
+            .access(&mut Services, 0, 0x40, 0x1000, 4, Some(5))
+            .unwrap_err();
+        assert!(error.contains("0x2000"), "{error}");
     }
 
     struct Transport {

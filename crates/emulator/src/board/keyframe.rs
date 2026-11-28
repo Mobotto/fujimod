@@ -58,7 +58,7 @@ pub struct Keyframe {
     quantum: Option<usize>,
     host_pause: bool,
     isolated_core: Option<usize>,
-    hooks: Vec<(usize, HookId)>,
+    hooks: Vec<(usize, Option<HookId>)>,
     mmio: Vec<(usize, u64, usize, u64)>,
     controllers: Vec<Option<usize>>,
     observations: Vec<(usize, Vec<u64>)>,
@@ -97,6 +97,7 @@ impl State {
         let Self {
             execution_policy,
             device_workers: _,
+            parked_until_sgi: _,
             host_pause: _,
             clock_limit: _,
             power_off,
@@ -107,6 +108,7 @@ impl State {
             core_interrupts: _,
             interrupt_changed,
             released,
+            release_state_changed: _,
             waiting,
             waiting_event,
             events,
@@ -135,11 +137,25 @@ impl State {
             reset_contexts: _,
             exclusive: _,
             code_run,
+            code_shadow: _,
+            blocks: _,
+            run_entries: _,
+            polls: _,
+            settled: _,
             active_slice: _,
+            code_write_deferred: _,
             parallel: _,
             decoders: _,
+            device_guard: _,
             memory_access: _,
             continuation: _,
+            // Host loop fast-forward configuration, wiring and counters; the
+            // proof leaves no architectural trace to restore.
+            mprofile_loops: _,
+            // Host-only diagnostics; not part of a keyframe.
+            access_histogram: _,
+            store_observer: _,
+            callback_service_time: _,
         } = self;
         Saved {
             execution_policy: *execution_policy,
@@ -173,7 +189,10 @@ impl State {
             unmodeled_system: unmodeled_system.clone(),
             processor_deadlines: processor_deadlines.clone(),
             processor_generations: processor_generations.clone(),
-            code_run: *code_run,
+            code_run: match code_run {
+                RunCode::Running(core) => Some(*core),
+                RunCode::Unknown | RunCode::DmaStopped(_) => None,
+            },
             gic: interrupts.as_ref().map(|g| g.gic.save()),
         }
     }
@@ -192,7 +211,8 @@ impl State {
             .clone_from(&saved.interrupt_delivery);
         self.irq_observations.clone_from(&saved.irq_observations);
         self.instructions.clone_from(&saved.instructions);
-        self.epoch_instructions.clone_from(&saved.epoch_instructions);
+        self.epoch_instructions
+            .clone_from(&saved.epoch_instructions);
         self.accounted.clone_from(&saved.accounted);
         self.deadlines.clone_from(&saved.deadlines);
         self.generations.clone_from(&saved.generations);
@@ -215,7 +235,8 @@ impl State {
             .clone_from(&saved.processor_deadlines);
         self.processor_generations
             .clone_from(&saved.processor_generations);
-        self.code_run = saved.code_run;
+        self.code_run = saved.code_run.map_or(RunCode::Unknown, RunCode::Running);
+        self.code_write_deferred = false;
         if let (Some(interrupts), Some(gic)) = (&mut self.interrupts, &saved.gic) {
             interrupts.gic.restore(gic)?;
         }
@@ -241,6 +262,7 @@ impl Board {
         Ok(())
     }
     pub fn checkpoint(&self, previous: Option<&Keyframe>) -> Result<Keyframe, String> {
+        self.return_execute_in_place()?;
         let state = self
             .state
             .try_borrow()
@@ -278,7 +300,7 @@ impl Board {
             quantum: self.quantum.get(),
             host_pause: self.host_pause.get(),
             isolated_core: self.isolated_core.get(),
-            hooks: self.hooks.clone(),
+            hooks: self.hook_wiring(),
             mmio: self.mmio.clone(),
             controllers: state
                 .core_interrupts
@@ -290,13 +312,14 @@ impl Board {
         })
     }
     pub fn restore_keyframe(&mut self, saved: &Keyframe) -> Result<(), String> {
+        self.return_execute_in_place()?;
         self.keyframe_owner(saved)?;
         let mut state = self
             .state
             .try_borrow_mut()
             .map_err(|_| "keyframe requires a stopped board")?;
         state.checkpoint_boundary()?;
-        if saved.hooks != self.hooks
+        if saved.hooks != self.hook_wiring()
             || saved.observations != self.observation_topology()
             || saved.mmio != self.mmio
             || saved.controllers
@@ -310,7 +333,15 @@ impl Board {
                 .mprofile
                 .iter()
                 .map(Option::is_some))
-            || state.armv7a.iter().map(|p|p.as_ref().map(|p|&p.config)).ne(saved.saved.armv7a.iter().map(|p|p.as_ref().map(|p|&p.config)))
+            || state
+                .armv7a
+                .iter()
+                .map(|p| p.as_ref().map(|p| &p.config))
+                .ne(saved
+                    .saved
+                    .armv7a
+                    .iter()
+                    .map(|p| p.as_ref().map(|p| &p.config)))
             || state.aprofile.iter().map(Option::is_some).ne(saved
                 .saved
                 .aprofile

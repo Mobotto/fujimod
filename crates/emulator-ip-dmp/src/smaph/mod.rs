@@ -952,7 +952,9 @@ fn rectangles_on(
     #[cfg(not(target_arch = "wasm32"))]
     let gpu_enabled = if gpu_requested {
         match fujimod_emulator_gpu::context() {
-            Ok(_) => true,
+            // Software adapters pay the compute dispatch and readback costs on
+            // top of CPU rasterization. Keep them available for parity checks.
+            Ok(gpu) => verify_gpu || gpu.adapter_device_type() != wgpu::DeviceType::Cpu,
             Err(error) if !verify_gpu && error.starts_with("host GPU adapter:") => false,
             Err(error) => return Err(error),
         }
@@ -1077,12 +1079,24 @@ fn rectangles_on(
             let readback = gpu_context.readback(surface.key())?;
             if let Some(cpu_output) = &verified {
                 let cpu_bytes = &cpu_output.get(address).unwrap().2;
-                if cpu_bytes != &readback.bytes {
-                    let offset = cpu_bytes
-                        .iter()
-                        .zip(&readback.bytes)
-                        .position(|(cpu, gpu)| cpu != gpu)
-                        .unwrap_or(cpu_bytes.len().min(readback.bytes.len()));
+                // Vulkan §36.1 only requires basic blend operations to have "a
+                // precision and dynamic range no lower than that used to
+                // represent destination components", so an RGBA8 driver may
+                // round each blend term to eight bits. Blended color channels
+                // may therefore land one byte from the CPU reference; lengths
+                // and every larger difference stay exact.
+                if cpu_bytes.len() != readback.bytes.len() {
+                    return Err(format!(
+                        "SMAPH GPU paint length differs from CPU at target {address:#x}: {} and {} bytes",
+                        cpu_bytes.len(),
+                        readback.bytes.len()
+                    ));
+                }
+                if let Some(offset) = cpu_bytes
+                    .iter()
+                    .zip(&readback.bytes)
+                    .position(|(cpu, gpu)| cpu.abs_diff(*gpu) > 1)
+                {
                     return Err(format!(
                         "SMAPH GPU paint differs from CPU at target {address:#x}, byte {offset}"
                     ));
@@ -1281,7 +1295,11 @@ mod tests {
         }
     }
     fn register(bus: &mut TestBus, base: u64, size: u64) -> Result<(), String> {
-        bus.register(base, size, Box::new(Renderer::new(base, 153, PixmapReadback::RotatesChannels)?))?;
+        bus.register(
+            base,
+            size,
+            Box::new(Renderer::new(base, 153, PixmapReadback::RotatesChannels)?),
+        )?;
         bus.register(0xff90e73c, 4, Box::new(AddressHigh))?;
         Ok(())
     }
@@ -1653,7 +1671,7 @@ mod tests {
         assert_eq!((cpu[0].0, cpu[0].1.len()), (0x102000, 256));
         if fujimod_emulator_gpu::context().is_ok() {
             assert_eq!(
-                rectangles_on(&mut cx, &paths, &fills, (true, false)).unwrap(),
+                rectangles_on(&mut cx, &paths, &fills, (true, true)).unwrap(),
                 cpu
             );
         }

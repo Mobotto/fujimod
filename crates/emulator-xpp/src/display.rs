@@ -157,9 +157,12 @@ impl Device for FrameClock {
     }
 }
 
-use fujimod_framebuffer_xpp::{CONTROL, VIDEO_ENABLE, LAYER_ENABLE, LAYER_BUFFER, VIDEO_SIZE, VIDEO_BUFFER, LAYER_SIZE};
+use fujimod_framebuffer_xpp::LAYER_BUFFER;
 #[cfg(test)]
-use fujimod_framebuffer_xpp::{LAYER_ORIGIN, OSD_ENABLE, OUTPUT_SIZE, PACKED_422, VIDEO_FORMAT};
+use fujimod_framebuffer_xpp::{
+    CONTROL, LAYER_ENABLE, LAYER_ORIGIN, LAYER_SIZE, OSD_ENABLE, OUTPUT_SIZE, PACKED_422,
+    VIDEO_BUFFER, VIDEO_ENABLE, VIDEO_FORMAT, VIDEO_SIZE,
+};
 
 /// Host output index and capture period of a scanned-out display output.
 #[derive(Clone, Copy, Debug)]
@@ -181,6 +184,73 @@ struct Handshake {
     status: bool,
     due: Option<u64>,
 }
+// Store the FNV-1a state after each chunk so an unchanged prefix needs
+// a byte comparison but no hashing. Only the final hash enters checkpoints.
+const DIGEST_CHUNK: usize = 256;
+const FNV_PRIME: u64 = 0x100_0000_01b3;
+const DIGEST_CHUNK_FACTOR: u64 = FNV_PRIME.wrapping_pow(DIGEST_CHUNK as u32);
+
+struct RenderedFrame {
+    inputs: fujimod_framebuffer_xpp::Capture,
+    rgba: Vec<u8>,
+    digest: Vec<u64>,
+}
+
+impl RenderedFrame {
+    fn digest(extent: (u32, u32), rgba: &[u8], previous: Option<Self>) -> Vec<u64> {
+        let same_extent = previous.filter(|frame| frame.inputs.extent() == extent);
+        let (mut digest, skip) = match same_extent {
+            Some(frame) => {
+                let chunks = rgba
+                    .chunks(DIGEST_CHUNK)
+                    .zip(frame.rgba.chunks(DIGEST_CHUNK))
+                    .take_while(|(new, old)| new == old)
+                    .count();
+                (frame.digest, chunks)
+            }
+            None => {
+                let (width, height) = extent;
+                let header = Self::hash(
+                    Self::hash(0xcbf2_9ce4_8422_2325, &width.to_le_bytes()),
+                    &height.to_le_bytes(),
+                );
+                (vec![header], 0)
+            }
+        };
+        digest.truncate(skip + 1);
+        Self::extend_digest(rgba, &mut digest);
+        digest
+    }
+
+    fn extend_digest(rgba: &[u8], digest: &mut Vec<u64>) {
+        for (index, bytes) in rgba.chunks(DIGEST_CHUNK).enumerate().skip(digest.len() - 1) {
+            let hash = digest[index];
+            let next = if let Some(previous) = index.checked_sub(2)
+                && bytes.len() == DIGEST_CHUNK
+                && digest[previous] as u8 == hash as u8
+                && rgba[previous * DIGEST_CHUNK..][..DIGEST_CHUNK] == *bytes
+            {
+                // For identical bytes and equal low hash bytes, each XOR
+                // preserves the difference between the two states. The FNV
+                // multiply scales that difference once per byte.
+                digest[previous + 1].wrapping_add(
+                    hash.wrapping_sub(digest[previous])
+                        .wrapping_mul(DIGEST_CHUNK_FACTOR),
+                )
+            } else {
+                Self::hash(hash, bytes)
+            };
+            digest.push(next);
+        }
+    }
+
+    fn hash(initial: u64, bytes: &[u8]) -> u64 {
+        bytes.iter().fold(initial, |hash, &byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(FNV_PRIME)
+        })
+    }
+}
+
 pub struct Output {
     base: u64,
     size: u64,
@@ -189,11 +259,7 @@ pub struct Output {
     words: BTreeMap<u64, u32>,
     scanout: Option<Scanout>,
     capture: Capture,
-    /// The 128-bit digest of the inputs `compose` last read, its composed hash,
-    /// and the sequence last delivered to scanout.
-    last: Option<((u64, u64), u64, u64)>,
-    /// Reusable buffer for hashing layer RAM without per-vsync heap allocations.
-    scratch: Vec<u8>,
+    last: Option<RenderedFrame>,
     handshake_ticks: Option<u64>,
     handshake: Handshake,
 }
@@ -239,7 +305,6 @@ impl Output {
             handshake_ticks: None,
             handshake: Handshake::default(),
             last: None,
-            scratch: Vec::new(),
             capture: Capture {
                 next: scanout.map_or(0, |s| s.period),
                 ..Capture::default()
@@ -257,82 +322,13 @@ impl Output {
     fn word(&self, offset: u64) -> u32 {
         self.words.get(&offset).copied().unwrap_or(0)
     }
-    fn compose(&self,cx:&mut Cx<'_>)->Result<Option<(u32,u32,Vec<u8>,u64)>,()> {
-        fujimod_framebuffer_xpp::Decoder{words:&self.words}.compose(|a,n|cx.ram_bytes(a,n))
-    }
-    /// The registers and source bytes `compose` reads; equal inputs compose
-    /// Zero-allocation 128-bit digest of the registers and layer RAM `compose` reads,
-    /// avoiding multi-megabyte heap copies on every vsync. `None` when a layer cannot be read.
-    fn inputs_digest(&mut self, cx: &mut Cx<'_>) -> Option<(u64, u64)> {
-        const P1: u64 = 0x9e37_79b9_7f4a_7c15;
-        const P2: u64 = 0xbf58_476d_1ce4_e5b9;
-        let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
-        let mut h2: u64 = 0x8422_2325_cbf2_9ce4;
-        let mix_u64 = |h1: &mut u64, h2: &mut u64, v: u64| {
-            *h1 = (*h1 ^ v).wrapping_mul(P1).rotate_left(27);
-            *h2 = (*h2 ^ v.rotate_left(31)).wrapping_mul(P2).rotate_left(33);
-        };
-        let mix_bytes = |h1: &mut u64, h2: &mut u64, bytes: &[u8]| {
-            mix_u64(h1, h2, bytes.len() as u64);
-            let mut chunks = bytes.chunks_exact(8);
-            for chunk in &mut chunks {
-                let v = u64::from_le_bytes(chunk.try_into().unwrap());
-                mix_u64(h1, h2, v);
-            }
-            let rem = chunks.remainder();
-            if !rem.is_empty() {
-                let mut tail = [0u8; 8];
-                tail[..rem.len()].copy_from_slice(rem);
-                mix_u64(h1, h2, u64::from_le_bytes(tail));
-            }
-        };
-        for (&offset, &value) in &self.words {
-            mix_u64(&mut h1, &mut h2, offset);
-            mix_u64(&mut h1, &mut h2, u64::from(value));
-        }
-        if self.word(CONTROL) & VIDEO_ENABLE != 0 {
-            let (w, h) = fujimod_framebuffer_xpp::Decoder::extent(self.word(VIDEO_SIZE))?;
-            let buffer = u64::from(self.word(VIDEO_BUFFER));
-            let size = w as usize * h as usize * 2;
-            if self.scratch.len() < size {
-                self.scratch.resize(size, 0);
-            }
-            cx.ram_read(buffer, &mut self.scratch[..size]).ok()?;
-            mix_bytes(&mut h1, &mut h2, &self.scratch[..size]);
-        }
-        let layer_enable = self.word(LAYER_ENABLE);
-        for layer in 0..4u64 {
-            if layer_enable & (1 << layer) == 0 {
-                continue;
-            }
-            let (w, h) = fujimod_framebuffer_xpp::Decoder::extent(self.word(LAYER_SIZE + 4 * layer))?;
-            let buffer = u64::from(self.word(LAYER_BUFFER + 4 * layer));
-            let size = w as usize * h as usize * 4;
-            if self.scratch.len() < size {
-                self.scratch.resize(size, 0);
-            }
-            cx.ram_read(buffer, &mut self.scratch[..size]).ok()?;
-            mix_bytes(&mut h1, &mut h2, &self.scratch[..size]);
-        }
-        Some((h1, h2))
-    }
     fn scan(&mut self, cx: &mut Cx<'_>, scanout: Scanout) {
-        let inputs = self.inputs_digest(cx);
-        if let (Some(inputs), Some((key, hash, delivered_seq))) = (inputs, &self.last)
-            && inputs == *key
-            && self.capture.hash == Some(*hash)
-            && *delivered_seq == self.capture.sequence
-        {
-            return;
-        }
-        self.last = None;
-        let (width, height, rgba, source) = match self.compose(cx) {
+        let decoder = fujimod_framebuffer_xpp::Decoder { words: &self.words };
+        let (inputs, source) = match decoder.capture(|address, len| cx.ram_bytes(address, len)) {
             Ok(Some(frame)) => frame,
             Ok(None) => {
-                let _ = cx.output_status(
-                    scanout.output,
-                    json!({ "active": false, "tick": cx.now() }),
-                );
+                let _ =
+                    cx.output_status(scanout.output, json!({ "active": false, "tick": cx.now() }));
                 return;
             }
             Err(()) => {
@@ -340,23 +336,29 @@ impl Output {
                 return;
             }
         };
-        // FNV-1a: a stable digest for the image-change sequence.
-        let hash = [width, height]
-            .iter()
-            .flat_map(|v| v.to_le_bytes())
-            .chain(rgba.iter().copied())
-            .fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
-                (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
+        let (width, height) = inputs.extent();
+        if !self.last.as_ref().is_some_and(|last| last.inputs == inputs) {
+            let rgba = match inputs.render() {
+                Ok(rgba) => rgba,
+                Err(()) => {
+                    cx.unmodeled();
+                    return;
+                }
+            };
+            let digest = RenderedFrame::digest((width, height), &rgba, self.last.take());
+            self.last = Some(RenderedFrame {
+                inputs,
+                rgba,
+                digest,
             });
+        }
+        let RenderedFrame { rgba, digest, .. } = self.last.as_ref().unwrap();
+        let hash = *digest.last().unwrap();
         if self.capture.hash != Some(hash) {
             self.capture.sequence += 1;
             self.capture.hash = Some(hash);
         }
-        if let Some(inputs) = inputs {
-            self.last = Some((inputs, hash, self.capture.sequence));
-        }
         let sequence = self.capture.sequence;
-        let decoder = fujimod_framebuffer_xpp::Decoder { words: &self.words };
         let video = decoder.video_shown();
         let layers = decoder.layers_shown();
         let status = json!({
@@ -374,7 +376,7 @@ impl Output {
                 sequence,
                 width,
                 height,
-                rgba,
+                rgba: rgba.clone(),
             })
         });
         if let Err(error) = delivered {
@@ -577,6 +579,7 @@ impl Output {
         Ok(())
     }
     fn apply(&mut self, state: OutputState) {
+        self.last = None;
         self.words = state.words;
         self.capture = state.capture;
         self.handshake = state.handshake;
@@ -587,6 +590,23 @@ impl Output {
 mod tests {
     use super::*;
     use fujimod_emulator_devices::{Host, Record};
+
+    #[test]
+    fn digest_replays_repeated_chunks_and_resumes_after_an_unchanged_prefix() {
+        let mut rgba = vec![0; DIGEST_CHUNK * 8 + 11];
+        rgba[DIGEST_CHUNK + 47] = 0xf3;
+        for low in 0..=255 {
+            let start = 0xabcd_ef12_3456_0000 | low;
+            let mut digest = vec![start];
+            RenderedFrame::extend_digest(&rgba, &mut digest);
+            assert_eq!(digest.last(), Some(&RenderedFrame::hash(start, &rgba)));
+
+            rgba[DIGEST_CHUNK * 3 + 5] ^= 0xa5;
+            digest.truncate(4);
+            RenderedFrame::extend_digest(&rgba, &mut digest);
+            assert_eq!(digest.last(), Some(&RenderedFrame::hash(start, &rgba)));
+        }
+    }
 
     #[derive(Default)]
     struct Clock {
@@ -648,6 +668,7 @@ mod tests {
         ram: Vec<u8>,
         frames: Vec<Frame>,
         active: Vec<bool>,
+        source: Option<String>,
     }
     impl Host for Screen {
         fn now(&self) -> u64 {
@@ -678,6 +699,7 @@ mod tests {
         }
         fn output_status(&mut self, _: usize, state: Value) -> Result<(), String> {
             self.active.push(state["active"] == true);
+            self.source = state["source"].as_str().map(str::to_owned);
             Ok(())
         }
         fn record(&mut self, _: Record) {}
@@ -800,18 +822,28 @@ mod tests {
         let frame = host.frames.last().unwrap();
         assert_eq!(frame.rgba, [0, 0, 255, 255, 128, 128, 255, 255]);
         assert_eq!(frame.sequence, 2);
+        let cached_pixels = out.last.as_ref().unwrap().rgba.as_ptr();
+        host.ram.copy_within(0x80..0x88, 0x90);
+        write(&mut out, &mut host, LAYER_BUFFER, 0x90);
+        host.now = 30;
+        out.advance(&mut Cx::new(&mut host, 0, 0, 0));
+        let frame = host.frames.last().unwrap();
+        assert_eq!(frame.sequence, 2);
+        assert_eq!(frame.rgba, [0, 0, 255, 255, 128, 128, 255, 255]);
+        assert_eq!(host.source.as_deref(), Some("0x90"));
+        assert_eq!(out.last.as_ref().unwrap().rgba.as_ptr(), cached_pixels);
         // With the OSD group disabled (+0x000 bit 2 clear) the video layer
         // stays: the playback information-off page (PLAYSTART_OSDOFF) writes
         // 0x1010101 there with the photo still programmed as the video layer.
         write(&mut out, &mut host, CONTROL, VIDEO_ENABLE);
-        host.now = 30;
+        host.now = 40;
         out.advance(&mut Cx::new(&mut host, 0, 0, 0));
         let frame = host.frames.last().unwrap();
         assert_eq!(frame.rgba, [0, 0, 255, 255, 0, 0, 255, 255]);
         // Only the packed 4:2:2 format is modeled.
         write(&mut out, &mut host, CONTROL, VIDEO_ENABLE | OSD_ENABLE);
         write(&mut out, &mut host, VIDEO_FORMAT, 0x222);
-        host.now = 40;
+        host.now = 50;
         let mut cx = Cx::new(&mut host, 0, 0, 0);
         out.advance(&mut cx);
         assert!(cx.is_unmodeled());

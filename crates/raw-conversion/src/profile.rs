@@ -38,6 +38,8 @@ pub enum Field {
     /// MONOCHROMATIC COLOR warm/cool on monochrome films; a white-balance
     /// word on color films.
     MonochromeWarmCool = 22,
+    /// SMOOTH SKIN EFFECT, 1 OFF, 2 WEAK, 3 STRONG like word 24.
+    SmoothSkin = 23,
     ColorChromeBlue = 24,
     /// MONOCHROMATIC COLOR magenta/green on monochrome films; a white-balance
     /// word on color films.
@@ -156,6 +158,8 @@ pub struct Settings {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub color_chrome_blue: Option<Strength>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub smooth_skin: Option<Strength>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub white_balance: Option<WhiteBalance>,
     /// Kelvin, 2500 to 10000, with `white_balance: KELVIN`.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -226,6 +230,7 @@ impl Settings {
             grain_size: other.grain_size.or(self.grain_size),
             color_chrome: other.color_chrome.or(self.color_chrome),
             color_chrome_blue: other.color_chrome_blue.or(self.color_chrome_blue),
+            smooth_skin: other.smooth_skin.or(self.smooth_skin),
             white_balance: other.white_balance.or(self.white_balance),
             color_temperature: other.color_temperature.or(self.color_temperature),
             white_balance_shift_red: other
@@ -256,6 +261,15 @@ impl Settings {
         let tenths = |v: i32, lo: i32, hi: i32, name: &str| {
             if (lo..=hi).contains(&v) {
                 Ok((v * 10) as u32)
+            } else {
+                Err(format!("{name} {v} is outside {lo}..={hi}"))
+            }
+        };
+        // White-balance shifts are plain menu steps: the camera's own as-shot profiles carry a RAF's R+1 B-4 as 1
+        // and -4, and it ignored shifts sent as tenths (40, 90).
+        let steps = |v: i32, lo: i32, hi: i32, name: &str| {
+            if (lo..=hi).contains(&v) {
+                Ok(v as u32)
             } else {
                 Err(format!("{name} {v} is outside {lo}..={hi}"))
             }
@@ -351,13 +365,13 @@ impl Settings {
         if let Some(v) = self.white_balance_shift_red {
             out.push((
                 Field::WhiteBalanceShiftRed,
-                tenths(v, -9, 9, "white balance shift red")?,
+                steps(v, -9, 9, "white balance shift red")?,
             ));
         }
         if let Some(v) = self.white_balance_shift_blue {
             out.push((
                 Field::WhiteBalanceShiftBlue,
-                tenths(v, -9, 9, "white balance shift blue")?,
+                steps(v, -9, 9, "white balance shift blue")?,
             ));
         }
         if let Some(v) = self.highlight {
@@ -417,6 +431,9 @@ impl Settings {
                 Field::MonochromeMagentaGreen,
                 tenths(mg, -18, 18, "monochrome magenta/green")?,
             ));
+        }
+        if let Some(v) = self.smooth_skin {
+            out.push((Field::SmoothSkin, strength(v)));
         }
         if let Some(v) = self.color_chrome_blue {
             out.push((Field::ColorChromeBlue, strength(v)));
@@ -506,7 +523,7 @@ mod tests {
         let s: Settings = serde_json::from_str(
             r#"{"film":"ACROS_R","grain":"STRONG","grain_size":"LARGE","noise_reduction":-4,
                 "monochrome_warm_cool":9,"monochrome_magenta_green":-9,"clarity":-5,
-                "color_chrome_blue":"WEAK","white_balance":"AS_SHOT","color_space":"SRGB",
+                "color_chrome_blue":"WEAK","smooth_skin":"STRONG","white_balance":"AS_SHOT","color_space":"SRGB",
                 "highlight":-1.5}"#,
         )
         .unwrap();
@@ -519,6 +536,7 @@ mod tests {
         assert_eq!(get(Field::MonochromeMagentaGreen), (-90i32) as u32);
         assert_eq!(get(Field::Clarity), (-50i32) as u32);
         assert_eq!(get(Field::ColorChromeBlue), 2);
+        assert_eq!(get(Field::SmoothSkin), 3);
         assert_eq!(get(Field::WhiteBalanceAsShot), 1);
         assert_eq!(get(Field::Highlight), (-15i32) as u32);
         assert!(!w.iter().any(|(f, _)| *f == Field::WhiteBalanceMode));
@@ -560,6 +578,17 @@ mod tests {
         let quarter: Settings =
             serde_json::from_str(r#"{"film":"PROVIA","highlight":0.25}"#).unwrap();
         assert!(quarter.words().is_err());
+    }
+
+    #[test]
+    fn white_balance_shifts_are_plain_steps() {
+        let s: Settings = serde_json::from_str(
+            r#"{"white_balance":"DAYLIGHT","white_balance_shift_red":4,"white_balance_shift_blue":-4}"#,
+        )
+        .unwrap();
+        let words = s.words().unwrap();
+        assert!(words.contains(&(Field::WhiteBalanceShiftRed, 4)));
+        assert!(words.contains(&(Field::WhiteBalanceShiftBlue, -4i32 as u32)));
     }
 
     #[test]

@@ -1,6 +1,6 @@
-use fujimod_catalog_configuration::RunEngine;
 use super::*;
 use crate::board::{factory::*, memory::BusMapping};
+use fujimod_catalog_configuration::RunEngine;
 use fujimod_emulator_cpu::{Model, arm};
 use fujimod_emulator_devices::{Cx, Device, checkpoint::Checkpoint};
 use serde::{Deserialize, Serialize};
@@ -59,6 +59,7 @@ pub(super) fn board_mode(mode: bus::Mode) -> Board {
         .map(|core| Processor {
             model: Model::CortexR5F,
             released: true,
+            parked_until_sgi: false,
             mprofile: None,
             rprofile: Some(fujimod_emulator_cpu_unicorn::rprofile::core::Options {
                 cp14_identity: 0x55aa,
@@ -262,6 +263,13 @@ fn replay_restores_pending_dma_deadlines_aliases_private_ram_and_partial_schedul
             .unwrap()
             .contains("different board")
     );
+}
+#[test]
+fn the_first_keyframe_reads_only_written_pages_and_still_holds_every_write() {
+    let mut board = board();
+    board.run_until(13, 17).unwrap();
+    let saved = board.checkpoint(None).unwrap();
+    assert_eq!(saved.memory, board.complete_state().unwrap().memory);
 }
 #[test]
 fn independent_cpu_allocations_refuse_instead_of_omitting_live_ram() {

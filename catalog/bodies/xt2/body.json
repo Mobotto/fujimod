@@ -4,19 +4,179 @@
   "id": "xt2",
   "soc_id": "xpp",
   "dram_bytes": 1073741824,
-  "nand": null,
-  "sensor": null,
-  "lens": null,
-  "display": null,
-  "microcontroller": null,
-  "power_control": null,
-  "card_slot": null,
-  "control_bus_chips": [],
+  "hardware": {
+    "profiles": {
+      "xt2-discovery": {
+        "block_overrides": [
+          {
+            "block_id": "pcie-root-complex",
+            "device": {
+              "model": "register_block",
+              "idle_bits": [],
+              "basis": "DesignWare PCIe root-complex registers of X-T2 4.41: routine 0xa7c1e0 programs +0x710 (port link control) and, after link up, +0x18 and +0x4; 0xa80950 programs outbound translation windows through +0x900..+0x91c to 0xfe081000 (endpoint configuration header, whose +0x3c/+0x3d interrupt line and pin are checked) and 0xf0000000. Plain registers: with the PHY link down, only the +0x710 setup before the poll is reached.",
+              "order": 1000
+            }
+          },
+          {
+            "block_id": "block-fffd5000",
+            "device": {
+              "model": "register_block",
+              "idle_bits": [
+                {
+                  "mask": 2147483648,
+                  "offset": 0
+                }
+              ],
+              "fixed_words": [
+                {
+                  "offset": 96,
+                  "value": 1
+                }
+              ],
+              "job": {
+                "start": {
+                  "mask": 1,
+                  "offset": 0
+                },
+                "status": {
+                  "mask": 1,
+                  "offset": 100
+                },
+                "ticks": 100000
+              },
+              "basis": "Borrowed discovery input from xt20-discovery, not measured on an X-T2: playback display engine at 0xfffd5000 (+0x000 bit 31 ready, bit 0 start, +0x060/+0x064 status/mirror, +0x068 final control, IRQ 143, 100000-tick completion).",
+              "order": 1001
+            }
+          },
+          {
+            "block_id": "block-fff5b000",
+            "device": {
+              "model": "register_block",
+              "idle_bits": [],
+              "basis": "X-Processor Pro register block at 0xfff5b000, adjacent to the UniH264 front-end.",
+              "order": 1002
+            }
+          },
+          {
+            "block_id": "block-fffd2000",
+            "device": {
+              "model": "register_block",
+              "idle_bits": [
+                {
+                  "mask": 1,
+                  "offset": 0
+                },
+                {
+                  "mask": 262148,
+                  "offset": 152
+                }
+              ],
+              "basis": "X-T2 4.41 register block at 0xfffd2000 (+0x000 bit 0 ready/idle polled == 1 by 0x15b61ac after writing 0; +0x098 bits 2 and 18 polled == 1 by 0x15b69e4 via 0x15b7bc0; +0x004/+0x008/+0x010/+0x09c accessed by 0x15b6cc0..0x15b7c0c when switching out of ADV. mode).",
+              "order": 1003
+            }
+          },
+          {
+            "block_id": "block-fff3c000",
+            "device": {
+              "model": "register_block",
+              "idle_bits": [],
+              "basis": "X-T2 4.41 ISP LUT SRAM page at 0xfff3c000, read during movie recording start by 0x170b854..0x170b864 (0x1000 words from 0xfff3b200).",
+              "order": 1004
+            }
+          },
+          {
+            "block_id": "block-fff3d000",
+            "device": {
+              "model": "register_block",
+              "idle_bits": [],
+              "basis": "X-T2 4.41 ISP LUT SRAM page at 0xfff3d000, read during movie recording start by 0x170b854..0x170b864 (0x1000 words from 0xfff3b200).",
+              "order": 1005
+            }
+          },
+          {
+            "block_id": "block-fff3e000",
+            "device": {
+              "model": "register_block",
+              "idle_bits": [],
+              "basis": "X-T2 4.41 ISP LUT SRAM page at 0xfff3e000, read during movie recording start by 0x170b854..0x170b864 (0x1000 words from 0xfff3b200).",
+              "order": 1006
+            }
+          },
+          {
+            "block_id": "block-fffcc000",
+            "device": {
+              "model": "register_block",
+              "idle_bits": [],
+              "job": {
+                "start": {
+                  "mask": 32768,
+                  "offset": 3072
+                },
+                "status": {
+                  "mask": 4096,
+                  "offset": 3112
+                },
+                "ticks": 800000
+              },
+              "basis": "X-T2 4.41 hardware H.264 movie codec at 0xfffcc000 (ISR 0x15ae53c on source 0x3e / GIC line 137, start +0xc00, status +0xc28/+0xc2c, ack +0xc30, ring windows +0x490..+0x49c, offset +0x4ac, bit count +0xd88/+0xd8c, geometry +0xe00/+0xe04).",
+              "order": 1007
+            }
+          },
+          {
+            "block_id": "h264-encoder",
+            "device": {
+              "model": "h264_encoder",
+              "run_ticks": 800000,
+              "basis": "X-T2 4.41 UniH264 front-end at 0xfff5c000 (register table at 0x1a9d9f4, GIC line 110, 60 Hz frame budget 800000 ticks)."
+            }
+          },
+          {
+            "block_id": "block-fffd4000",
+            "device": {
+              "model": "register_block",
+              "idle_bits": [
+                {
+                  "mask": 1,
+                  "offset": 0
+                },
+                {
+                  "mask": 65537,
+                  "offset": 136
+                }
+              ],
+              "commands": [
+                {
+                  "mask": 1,
+                  "state": 0,
+                  "status": 144,
+                  "value": 1,
+                  "word": 148
+                }
+              ],
+              "job": {
+                "start": {
+                  "mask": 1,
+                  "offset": 4
+                },
+                "status": {
+                  "mask": 1,
+                  "offset": 144
+                },
+                "ticks": 144000
+              },
+              "basis": "Unit at 0xfffd4000 of X-T20 2.11 section 6: a field-writer family covers +0x000..+0x098 (0x155d7c4 writes +0x00 bit 0, then 0x155d820..0x155e158 write +0x004, +0x008, +0x010..+0x02c, +0x040..+0x06c and +0x080..+0x098 with 14-, 3- and 1-bit fields). Three words are read only as status: +0x088 (0x155df64 takes bits 20..21, 16, 4..5 and 0), +0x090 (0x155dfa0) and +0x094 (0x155e09c), six flags each. The recording pipeline enters it through 0x155d16c (callers 0x1615ce4 and 0x16b1b7c), which first calls 0x155d0ec: that writes the +0x00 bit and polls it through 0x155d7f8 until it reads 1. 0x155d40c then polls +0x088 through 0x155df64 until bit 0 and bit 16 both read 1. On X-T2 4.41, +0x04 bit 0 starts a run that pulses GIC 142 (descriptor row 0x42) and completes the queued request. The words read back their last write and start at 0; +0x00 bit 0 and +0x088 bits 0 and 16 are the only status bits the driver waits for and are declared idle. No DMA or data is modeled.",
+              "order": 1008
+            }
+          }
+        ],
+        "dram_basis": "Declared discovery input from firmware, not measured: X-T2 4.41 section 5 0xcf8200 sets the attribute of 0x13d4000-0x3fffffff to 3, the value it gives its own read-write data at 0xf99000 (0xcf81b0), so the firmware uses RAM up to 1 GiB. RAM population and the camera MMU table are not read."
+      }
+    }
+  },
   "connections": [
     {
       "id": "flash-storage",
-      "kind": "control",
-      "signals": []
+      "kind": "control"
     },
     {
       "id": "controls-adc-1",
@@ -24,8 +184,7 @@
       "signals": [
         {
           "kind": "adc",
-          "channel": 1,
-          "threshold": null
+          "channel": 1
         }
       ]
     },
@@ -35,8 +194,7 @@
       "signals": [
         {
           "kind": "adc",
-          "channel": 2,
-          "threshold": null
+          "channel": 2
         }
       ]
     },
@@ -46,8 +204,7 @@
       "signals": [
         {
           "kind": "adc",
-          "channel": 3,
-          "threshold": null
+          "channel": 3
         }
       ]
     },
@@ -57,8 +214,7 @@
       "signals": [
         {
           "kind": "adc",
-          "channel": 5,
-          "threshold": null
+          "channel": 5
         }
       ]
     },
@@ -68,8 +224,7 @@
       "signals": [
         {
           "kind": "adc",
-          "channel": 6,
-          "threshold": null
+          "channel": 6
         }
       ]
     },
@@ -79,8 +234,7 @@
       "signals": [
         {
           "kind": "adc",
-          "channel": 7,
-          "threshold": null
+          "channel": 7
         }
       ]
     },
@@ -202,119 +356,5 @@
       "target_id": "xt2-flash",
       "signal": "storage"
     }
-  ],
-  "hardware": {
-    "serial_attachments": [],
-    "gpio_feedback": [],
-    "keypad_samples": {},
-    "thermal_connection_ids": [],
-    "profiles": {
-      "xt2-discovery": {
-        "dram_basis": "Declared discovery input from firmware, not measured: X-T2 4.41 section 5 0xcf8200 sets the attribute of 0x13d4000-0x3fffffff to 3, the value it gives its own read-write data at 0xf99000 (0xcf81b0), so the firmware uses RAM up to 1 GiB. RAM population and the camera MMU table are not read.",
-        "register_maps": {
-          "register_blocks": [
-            {
-              "base": 4290772992,
-              "size": 4096,
-              "idle_bits": [],
-              "basis": "DesignWare PCIe root-complex registers of X-T2 4.41: routine 0xa7c1e0 programs +0x710 (port link control) and, after link up, +0x18 and +0x4; 0xa80950 programs outbound translation windows through +0x900..+0x91c to 0xfe081000 (endpoint configuration header, whose +0x3c/+0x3d interrupt line and pin are checked) and 0xf0000000. Plain registers: with the PHY link down, only the +0x710 setup before the poll is reached."
-            },
-            {
-              "base": 4294778880,
-              "size": 4096,
-              "idle_bits": [
-                {
-                  "offset": 0,
-                  "mask": 1
-                },
-                {
-                  "offset": 152,
-                  "mask": 262148
-                }
-              ],
-              "basis": "X-T2 4.41 register block at 0xfffd2000 (+0x000 bit 0 ready/idle polled == 1 by 0x15b61ac after writing 0; +0x098 bits 2 and 18 polled == 1 by 0x15b69e4 via 0x15b7bc0; +0x004/+0x008/+0x010/+0x09c accessed by 0x15b6cc0..0x15b7c0c when switching out of ADV. mode)."
-            },
-            {
-              "base": 4294791168,
-              "size": 4096,
-              "idle_bits": [
-                {
-                  "offset": 0,
-                  "mask": 2147483648
-                }
-              ],
-              "job": {
-                "start": {
-                  "offset": 0,
-                  "mask": 1
-                },
-                "status": {
-                  "offset": 100,
-                  "mask": 1
-                },
-                "irq_route": 143,
-                "ticks": 100000
-              },
-              "fixed_words": [
-                {
-                  "offset": 96,
-                  "value": 1
-                }
-              ],
-              "basis": "Borrowed discovery input from xt20-discovery, not measured on an X-T2: playback display engine at 0xfffd5000 (+0x000 bit 31 ready, bit 0 start, +0x060/+0x064 status/mirror, +0x068 final control, IRQ 143, 100000-tick completion)."
-            },
-            {
-              "base": 4294164480,
-              "size": 4096,
-              "idle_bits": [],
-              "basis": "X-T2 4.41 ISP LUT SRAM page at 0xfff3c000, read during movie recording start by 0x170b854..0x170b864 (0x1000 words from 0xfff3b200)."
-            },
-            {
-              "base": 4294168576,
-              "size": 4096,
-              "idle_bits": [],
-              "basis": "X-T2 4.41 ISP LUT SRAM page at 0xfff3d000, read during movie recording start by 0x170b854..0x170b864 (0x1000 words from 0xfff3b200)."
-            },
-            {
-              "base": 4294172672,
-              "size": 4096,
-              "idle_bits": [],
-              "basis": "X-T2 4.41 ISP LUT SRAM page at 0xfff3e000, read during movie recording start by 0x170b854..0x170b864 (0x1000 words from 0xfff3b200)."
-            },
-            {
-              "base": 4294291456,
-              "size": 4096,
-              "idle_bits": [],
-              "basis": "X-Processor Pro register block at 0xfff5b000, adjacent to the UniH264 front-end."
-            },
-            {
-              "base": 4294754304,
-              "size": 4096,
-              "idle_bits": [],
-              "job": {
-                "start": {
-                  "offset": 3072,
-                  "mask": 32768
-                },
-                "status": {
-                  "offset": 3112,
-                  "mask": 4096
-                },
-                "irq_route": 137,
-                "ticks": 800000
-              },
-              "basis": "X-T2 4.41 hardware H.264 movie codec at 0xfffcc000 (ISR 0x15ae53c on source 0x3e / GIC line 137, start +0xc00, status +0xc28/+0xc2c, ack +0xc30, ring windows +0x490..+0x49c, offset +0x4ac, bit count +0xd88/+0xd8c, geometry +0xe00/+0xe04)."
-            }
-          ],
-          "h264_encoder": {
-            "base": 4294295552,
-            "size": 4096,
-            "irq_route": 110,
-            "run_ticks": 800000,
-            "basis": "X-T2 4.41 UniH264 front-end at 0xfff5c000 (register table at 0x1a9d9f4, GIC line 110, 60 Hz frame budget 800000 ticks)."
-          }
-        }
-      }
-    }
-  }
+  ]
 }

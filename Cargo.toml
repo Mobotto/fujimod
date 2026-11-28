@@ -16,6 +16,7 @@ members = [
   "crates/usb-proxy",
   "crates/webrtc",
   "crates/raw-conversion",
+  "crates/multishot",
   "crates/sync-protocol",
   "crates/file-send",
   "crates/catalog",
@@ -26,6 +27,7 @@ members = [
   "crates/catalog-restart",
   "crates/catalog-workflows",
   "crates/catalog-firmware-identity",
+  "crates/catalog-format",
   "crates/catalog-configuration",
   "crates/catalog-resolution",
   "crates/catalog-construction",
@@ -41,9 +43,13 @@ members = [
   "crates/emulator",
   "crates/perf",
   "crates/emulator-boot",
+  "crates/emulator-camera",
+  "crates/fujimod-camera",
   "crates/emulator-board-graph",
   "crates/emulator-session",
   "crates/emulator-cli",
+  "crates/emulator-gui",
+  "apps/emulator-gui/src-tauri",
   "crates/catalog-wiring",
   "crates/emulator-controls",
   "crates/mcp-core",
@@ -179,7 +185,10 @@ fujimod-emulator = { path = "crates/emulator", version = "0.1.0" }
 fujimod-perf = { path = "crates/perf", version = "0.1.0" }
 fujimod-emulator-board-graph = { path = "crates/emulator-board-graph", version = "0.1.0" }
 fujimod-emulator-boot = { path = "crates/emulator-boot", version = "0.1.0" }
+fujimod-emulator-camera = { path = "crates/emulator-camera", version = "0.1.0" }
+fujimod-camera = { path = "crates/fujimod-camera", version = "0.1.0" }
 fujimod-emulator-session = { path = "crates/emulator-session", version = "0.1.0" }
+fujimod-emulator-gui = { path = "crates/emulator-gui", version = "0.1.0" }
 fujimod-emulator-devices = { path = "crates/emulator-devices", version = "0.1.0" }
 fujimod-emulator-models = { path = "crates/emulator-models", version = "0.1.0" }
 fujimod-emulator-exr2-boot-serial = { path = "crates/emulator-exr2-boot-serial", version = "0.1.0" }
@@ -247,12 +256,20 @@ fujimod-mcp-core = { path = "crates/mcp-core", version = "0.1.0" }
 fujimod-mcp-camera = { path = "crates/mcp-camera", version = "0.1.0" }
 rmcp = "3.11"
 tokio = "1"
+ureq = { version = "2.12", default-features = false, features = ["tls"] }
 base64 = "0.23"
 serde = "1"
 serde_json = "1"
 schemars = "1.2.3"
 ciborium = "0.2"
-smoltcp = { version = "0.12", default-features = false, features = ["std", "medium-ethernet", "proto-ipv4", "proto-dhcpv4", "proto-dns", "socket-udp"] }
+smoltcp = { version = "0.12", default-features = false, features = [
+  "std",
+  "medium-ethernet",
+  "proto-ipv4",
+  "proto-dhcpv4",
+  "proto-dns",
+  "socket-udp",
+] }
 fujimod-usb = { path = "crates/usb", version = "0.1.0" }
 fujimod-usb-app80 = { path = "crates/usb-app80", version = "0.1.0" }
 fujimod-usb-app80-types = { path = "crates/usb-app80-types", version = "0.1.0" }
@@ -264,7 +281,12 @@ sha2 = "0.10"
 thiserror = "2"
 futures-lite = "2"
 futures-timer = { version = "3", features = ["wasm-bindgen"] }
-pyo3 = { version = "=0.30.1", features = ["extension-module", "abi3-py310", "experimental-async", "multiple-pymethods"] }
+pyo3 = { version = "=0.30.1", features = [
+  "extension-module",
+  "abi3-py310",
+  "experimental-async",
+  "multiple-pymethods",
+] }
 
 js-sys = "0.3"
 wasm-bindgen-test = "0.3"
@@ -285,6 +307,19 @@ futures-channel = "0.3"
 # opt-level 3. A device edit rebuilds the X70 boot binary in about 9 CPU
 # seconds; ThinLTO would add about 40 seconds of linking to each build for a
 # boot about 5% faster.
+# CI test builds: no incremental state, line tables for backtraces in our
+# crates, no debug info in dependencies. Debug info dominates link time and the
+# size of the test binaries CI archives and hands to its test shards.
+[profile.ci]
+inherits = "dev"
+debug = "line-tables-only"
+incremental = false
+# The standard library ships its own debug info in every test binary.
+strip = "debuginfo"
+
+[profile.ci.package."*"]
+debug = false
+
 [profile.release]
 opt-level = 2
 lto = "off"
@@ -305,9 +340,26 @@ lto = "thin"
 codegen-units = 16
 strip = "debuginfo"
 
+# The native emulator executable for long boots: `cargo build --profile release-emulator
+# -p fujimod-emulator-cli --bin fujimod-emulator` (output in target/release-emulator). ThinLTO
+# inlines the execution core across crates, which `release` cannot. A separate profile, because
+# its builds are slower and `release` is tuned for fast rebuilds of every other artifact.
+[profile.release-emulator]
+inherits = "release"
+opt-level = 3
+lto = "thin"
+codegen-units = 16
+incremental = false
+
 # Build executables stay unstripped; distribution profiles apply to libraries.
 # The binding generator's build scripts parse the App80 and service sources on
 # every USB or service edit, so they are optimized.
 [profile.release.build-override]
 strip = "none"
 opt-level = 3
+
+[patch.crates-io]
+# justjake/openh264-rs#1 (itsties emscripten-target, d88b8d96): build.rs reads
+# CARGO_CFG_TARGET_FAMILY as a list ("unix,wasm" on wasm32-unknown-emscripten) and
+# builds the emscripten OS as Linux. Replace with the merged or released crate.
+openh264-sys2 = { git = "https://github.com/justjake/openh264-rs", rev = "d88b8d9612d5f445691378535b672180280b2fda" }

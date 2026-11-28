@@ -55,7 +55,7 @@ pub(crate) struct Fragment {
     pub power_controller_registers: BTreeMap<String, u16>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct WindowOptions {
     pub base: u64,
@@ -73,6 +73,45 @@ impl Fragment {
 pub(crate) enum Entry {
     MaskRom(Vec<u8>),
     CardHandoff(Handoff),
+    /// The boot-setup stage, entered from internal flash in place of the boot ROM.
+    SetupHandoff(SetupHandoff),
+}
+
+/// The boot-setup stage as the boot ROM would leave it: the image copied from internal flash to
+/// boot SRAM, the entry the ROM branches to, and the boot-source straps it samples.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SetupHandoff {
+    pub pc: u64,
+    pub sp: u64,
+    /// Offset of the stage in the update image's XOR-DAT payload.
+    pub dat_offset: u64,
+    pub length: u64,
+    pub sha256: String,
+    pub source_straps: u32,
+    /// Device windows the stock setup needs beyond the shared ROM-start fragment.
+    #[serde(default)]
+    pub device: Vec<DeviceWindow>,
+}
+
+impl SetupHandoff {
+    pub fn for_firmware(firmware: &str) -> Option<Result<Self, String>> {
+        match firmware {
+            "xm5-130" => Some(
+                toml::from_str(include_str!(
+                    "../../../../catalog/firmware/xm5/1.30/xp5-boot/setup-handoff.toml"
+                ))
+                .map_err(|error| format!("setup-handoff.toml: {error}")),
+            ),
+            "xe5-112" => Some(
+                toml::from_str(include_str!(
+                    "../../../../catalog/firmware/xe5/1.12/xp5-boot/setup-handoff.toml"
+                ))
+                .map_err(|error| format!("setup-handoff.toml: {error}")),
+            ),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -83,14 +122,30 @@ pub(crate) struct Handoff {
     pub slot: u64,
     pub stage_max_bytes: usize,
     pub power_controller_registers: BTreeMap<String, u16>,
+    /// Device windows this firmware's SD card stage needs beyond the shared ROM-start fragment.
+    /// A bring-up stub listed here answers before the fragment's stub of the same page.
+    #[serde(default)]
+    pub device: Vec<DeviceWindow>,
+    /// Options this firmware's ROM and SD card starts set on windows the boot manifest declares.
+    #[serde(default)]
+    pub window_options: Vec<WindowOptions>,
 }
 
 impl Handoff {
     pub fn for_firmware(firmware: &str) -> Option<Result<Self, String>> {
         match firmware {
-            "xt5-431" => Some(toml::from_str(include_str!(
-                "../../../../catalog/firmware/xt5/4.31/xp5-boot/card-handoff.toml"
-            )).map_err(|error| format!("card-handoff.toml: {error}"))),
+            "xt5-431" => Some(
+                toml::from_str(include_str!(
+                    "../../../../catalog/firmware/xt5/4.31/xp5-boot/card-handoff.toml"
+                ))
+                .map_err(|error| format!("card-handoff.toml: {error}")),
+            ),
+            "xh2-530" => Some(
+                toml::from_str(include_str!(
+                    "../../../../catalog/firmware/xh2/5.30/xp5-boot/card-handoff.toml"
+                ))
+                .map_err(|error| format!("card-handoff.toml: {error}")),
+            ),
             _ => None,
         }
     }
@@ -104,35 +159,81 @@ pub(crate) struct RomStart {
     pub card_present: bool,
     /// A raw SD card image in place of the in-memory FAT32 volume.
     pub card_image: Option<super::card_image::CardImage>,
+    /// Device windows the firmware's stock setup needs beyond the shared ROM-start fragment
+    /// (`card-handoff.toml` `[[device]]`). They apply to every start that runs that setup: the
+    /// mask ROM start as well as the SD card hand-off.
+    pub setup_windows: Vec<DeviceWindow>,
+    /// The firmware's own power-controller reset registers for a mask ROM start, when it declares
+    /// a hand-off (`card-handoff.toml`); they replace the shared fragment's, whose register 0x10
+    /// value follows another body's stage-one wake-cause mapping.
+    pub reset_registers: Option<BTreeMap<String, u16>>,
+    /// The firmware's own window options for these starts (`card-handoff.toml`
+    /// `[[window_options]]`), applied after the shared fragment's.
+    pub setup_window_options: Vec<WindowOptions>,
 }
 
 impl RomStart {
-    /// Read and verify the boot ROM at `rom_path` (plain or zstd-compressed), then build the start.
+    /// Read and verify a boot ROM input (plain or zstd-compressed), then build the start.
     pub fn load(
-        rom_path: &Path,
+        rom: crate::FirmwareFile,
         dials_held: bool,
         card_files: Vec<(String, PathBuf)>,
         card_present: bool,
     ) -> Result<Self, String> {
-        let packed = std::fs::read(rom_path).map_err(|e| format!("{}: {e}", rom_path.display()))?;
-        let rom = if rom_path.extension().is_some_and(|ext| ext == "zst") {
-            zstd::stream::decode_all(packed.as_slice())
-                .map_err(|e| format!("{}: {e}", rom_path.display()))?
-        } else {
-            packed
-        };
-        if rom.len() != ROM_SIZE {
-            return Err(format!("boot ROM is {} bytes, expected {ROM_SIZE}", rom.len()));
+        let captured = rom.read(crate::firmware_file::MAX_BYTES)?;
+        if captured.len() < ROM_SIZE {
+            return Err(format!(
+                "boot ROM is {} bytes, expected at least {ROM_SIZE}",
+                captured.len()
+            ));
         }
-        let digest: String = Sha256::digest(&rom).iter().map(|b| format!("{b:02x}")).collect();
+        let rom = &captured[..ROM_SIZE];
+        let digest: String = Sha256::digest(rom)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
         if digest != ROM_SHA256 {
             return Err(format!("boot ROM SHA-256 {digest} is not the captured ROM"));
         }
-        Self::with_media(Entry::MaskRom(rom), dials_held, card_files, card_present)
+        Self::with_media(
+            Entry::MaskRom(rom.to_vec()),
+            dials_held,
+            card_files,
+            card_present,
+        )
     }
 
-    pub fn from_card_handoff(handoff: Handoff, files: Vec<(String, PathBuf)>) -> Result<Self, String> {
-        Self::with_media(Entry::CardHandoff(handoff), true, files, true)
+    pub fn from_setup_handoff(handoff: SetupHandoff) -> Result<Self, String> {
+        let straps = handoff.source_straps;
+        let setup_windows = handoff.device.clone();
+        let mut start = Self::with_media(Entry::SetupHandoff(handoff), false, Vec::new(), false)?;
+        start.source_straps = straps;
+        start.setup_windows = setup_windows;
+        Ok(start)
+    }
+
+    pub fn from_card_handoff(
+        handoff: Handoff,
+        files: Vec<(String, PathBuf)>,
+    ) -> Result<Self, String> {
+        let (setup_windows, window_options) =
+            (handoff.device.clone(), handoff.window_options.clone());
+        let mut start = Self::with_media(Entry::CardHandoff(handoff), true, files, true)?;
+        start.setup_windows = setup_windows;
+        start.setup_window_options = window_options;
+        Ok(start)
+    }
+
+    /// Add the stock-setup windows and the power-controller reset registers `firmware` declares
+    /// for its ROM and SD card starts.
+    pub fn with_setup_windows_of(mut self, firmware: &str) -> Result<Self, String> {
+        if let Some(handoff) = Handoff::for_firmware(firmware) {
+            let handoff = handoff?;
+            self.setup_windows = handoff.device;
+            self.setup_window_options = handoff.window_options;
+            self.reset_registers = Some(handoff.power_controller_registers);
+        }
+        Ok(self)
     }
 
     fn with_media(
@@ -147,13 +248,19 @@ impl RomStart {
             // file) and `ffboot.bin` (the loader's RAM image), any case, in the root. Every other
             // name, with or without a directory, is refused, so this start cannot carry the
             // update (`FPUPDATE.DAT`, `*.DAT`) and cannot be used to prepare an installable card.
-            if !CARD_FILE_NAMES.iter().any(|allowed| name.eq_ignore_ascii_case(allowed)) {
+            if !CARD_FILE_NAMES
+                .iter()
+                .any(|allowed| name.eq_ignore_ascii_case(allowed))
+            {
                 return Err(format!(
                     "card file {name:?} refused: this emulator start carries startup-card files only \
                      (marble_init.bin, ffboot.bin)"
                 ));
             }
-            if files.iter().any(|(existing, _)| existing.eq_ignore_ascii_case(&name)) {
+            if files
+                .iter()
+                .any(|(existing, _)| existing.eq_ignore_ascii_case(&name))
+            {
                 return Err(format!("card file {name:?} given twice"));
             }
             let size = std::fs::metadata(&source)
@@ -170,17 +277,26 @@ impl RomStart {
         }
         Ok(Self {
             entry,
-            source_straps: if dials_held { STRAPS_SD } else { STRAPS_DIRECT_FLASH },
+            source_straps: if dials_held {
+                STRAPS_SD
+            } else {
+                STRAPS_DIRECT_FLASH
+            },
             card_files: files,
             card_present,
             card_image: None,
+            setup_windows: Vec::new(),
+            reset_registers: None,
+            setup_window_options: Vec::new(),
         })
     }
 
     /// Use a raw SD card image instead of the formatted volume.
     pub fn with_card_image(mut self, path: &Path) -> Result<Self, String> {
         if !self.card_files.is_empty() {
-            return Err("--sd-image and --sd-file are alternatives: the image is the whole card".into());
+            return Err(
+                "--sd-image and --sd-file are alternatives: the image is the whole card".into(),
+            );
         }
         self.card_image = Some(super::card_image::CardImage::load(path)?);
         Ok(self)
@@ -200,6 +316,136 @@ mod tests {
     }
 
     #[test]
+    fn x_m5_setup_handoff_declares_the_boot_setup_extent() {
+        let handoff = SetupHandoff::for_firmware("xm5-130").unwrap().unwrap();
+        assert_eq!(
+            (handoff.pc, handoff.dat_offset, handoff.length),
+            (0xff80_0000, 0xabc, 0x2c000)
+        );
+        assert_eq!(handoff.sha256.len(), 64);
+        assert_eq!(handoff.source_straps, 1);
+        assert!(SetupHandoff::for_firmware("xt5-431").is_none());
+        let start = RomStart::from_setup_handoff(handoff).unwrap();
+        assert_eq!(start.source_straps, 1);
+        assert!(!start.card_present && start.card_files.is_empty());
+    }
+
+    #[test]
+    fn the_xt5_card_handoff_lists_its_own_setup_windows() {
+        let handoff = Handoff::for_firmware("xt5-431").unwrap().unwrap();
+        assert_eq!(
+            (handoff.pc, handoff.sp, handoff.slot),
+            (0xff80_0000, 0xff83_c000, 0xff9b_0000)
+        );
+        // The memory-controller status the X-T5 setup polls without writing it first.
+        let status = handoff
+            .device
+            .iter()
+            .find(|window| window.base == 0xfaf0_7000)
+            .unwrap();
+        assert_eq!(status.kind, "bringup-stub");
+        let registers = status.options["registers"].as_array().unwrap();
+        assert!(registers.iter().any(|register| {
+            register["offset"].as_integer() == Some(0x780)
+                && register["mode"].as_str() == Some("constant")
+                && register["value"].as_integer() == Some(1)
+        }));
+        // No window is declared twice, and none overlaps another.
+        let mut extents: Vec<(u64, u64)> = handoff
+            .device
+            .iter()
+            .map(|window| (window.base, window.base + window.size))
+            .collect();
+        extents.sort_unstable();
+        assert!(extents.windows(2).all(|pair| pair[0].1 <= pair[1].0));
+        assert!(Handoff::for_firmware("x100vi-131").is_none());
+    }
+
+    #[test]
+    fn the_xh2_card_handoff_declares_the_stock_setup_it_runs() {
+        let handoff = Handoff::for_firmware("xh2-530").unwrap().unwrap();
+        assert_eq!(
+            (handoff.pc, handoff.sp, handoff.slot),
+            (0xff80_0000, 0xff83_c000, 0xff9b_0000)
+        );
+        assert_eq!(handoff.power_controller_registers["0"], 0x8202);
+        assert_eq!(handoff.power_controller_registers["10"], 2);
+        // The memory-controller status pages answer the setup's polls.
+        for base in [0xfaf0_7000, 0xfaf1_7000, 0xfaf2_7000, 0xfaf3_7000] {
+            let status = handoff
+                .device
+                .iter()
+                .find(|window| window.base == base)
+                .unwrap();
+            assert_eq!(status.kind, "bringup-stub");
+        }
+        // No window is declared twice, and none overlaps another.
+        let mut extents: Vec<(u64, u64)> = handoff
+            .device
+            .iter()
+            .map(|window| (window.base, window.base + window.size))
+            .collect();
+        extents.sort_unstable();
+        assert!(extents.windows(2).all(|pair| pair[0].1 <= pair[1].0));
+        let card = RomStart::from_card_handoff(handoff, vec![]).unwrap();
+        let gpio = card
+            .setup_window_options
+            .iter()
+            .find(|options| options.base == 0xff90_7000)
+            .unwrap();
+        assert_eq!(gpio.set["pad_model"].as_str(), Some("data-latch"));
+    }
+
+    #[test]
+    fn a_mask_rom_start_takes_the_setup_windows_of_its_firmware() {
+        let xt5 = start(true, vec![])
+            .unwrap()
+            .with_setup_windows_of("xt5-431")
+            .unwrap();
+        assert!(
+            xt5.setup_windows
+                .iter()
+                .any(|window| window.base == 0xfaf0_7000)
+        );
+        assert_eq!(xt5.reset_registers.as_ref().unwrap()["10"], 2);
+        assert!(start(true, vec![]).unwrap().reset_registers.is_none());
+        let handoff = Handoff::for_firmware("xt5-431").unwrap().unwrap();
+        let card = RomStart::from_card_handoff(handoff, vec![]).unwrap();
+        assert_eq!(card.setup_windows.len(), xt5.setup_windows.len());
+        // The stock setup programs the GPIO output enables, so these starts use the pad model
+        // that reads them.
+        let gpio = xt5
+            .setup_window_options
+            .iter()
+            .find(|options| options.base == 0xff90_7000)
+            .unwrap();
+        assert_eq!(gpio.set["pad_model"].as_str(), Some("data-latch"));
+        assert_eq!(
+            card.setup_window_options.len(),
+            xt5.setup_window_options.len()
+        );
+        // A firmware that declares none keeps the shared fragment alone.
+        assert!(
+            start(true, vec![])
+                .unwrap()
+                .with_setup_windows_of("x100vi-131")
+                .unwrap()
+                .setup_windows
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn x_e5_setup_handoff_declares_the_same_boot_setup_stage_as_the_x_m5() {
+        let x_e5 = SetupHandoff::for_firmware("xe5-112").unwrap().unwrap();
+        let x_m5 = SetupHandoff::for_firmware("xm5-130").unwrap().unwrap();
+        assert_eq!(
+            (x_e5.pc, x_e5.sp, x_e5.dat_offset, x_e5.length, &x_e5.sha256),
+            (x_m5.pc, x_m5.sp, x_m5.dat_offset, x_m5.length, &x_m5.sha256),
+        );
+    }
+
+    #[test]
     fn held_dials_pick_the_sd_straps() {
         let start = start(true, vec![]).unwrap();
         assert!(matches!(start.entry, Entry::MaskRom(ref bytes) if bytes.len() == ROM_SIZE));
@@ -208,7 +454,10 @@ mod tests {
 
     #[test]
     fn released_dials_pick_flash_straps() {
-        assert_eq!(start(false, vec![]).unwrap().source_straps, STRAPS_DIRECT_FLASH);
+        assert_eq!(
+            start(false, vec![]).unwrap().source_straps,
+            STRAPS_DIRECT_FLASH
+        );
     }
 
     #[test]
@@ -234,27 +483,43 @@ mod tests {
             "..",
             "",
         ] {
-            let error = start(true, vec![(name.to_string(), PathBuf::from("/nonexistent"))])
-                .err()
-                .expect(name);
+            let error = start(
+                true,
+                vec![(name.to_string(), PathBuf::from("/nonexistent"))],
+            )
+            .err()
+            .expect(name);
             assert!(error.contains("startup-card files only"), "{name}: {error}");
         }
     }
 
     #[test]
     fn exactly_the_two_boot_files_are_accepted_in_any_case_once_each() {
-        let directory = std::env::temp_dir().join(format!("rom-start-names-{}", std::process::id()));
+        let directory =
+            std::env::temp_dir().join(format!("rom-start-names-{}", std::process::id()));
         std::fs::create_dir_all(&directory).unwrap();
         let file = directory.join("file.bin");
         std::fs::write(&file, b"abcd").unwrap();
         let both = |first: &str, second: &str| {
-            start(true, vec![(first.to_string(), file.clone()), (second.to_string(), file.clone())])
+            start(
+                true,
+                vec![
+                    (first.to_string(), file.clone()),
+                    (second.to_string(), file.clone()),
+                ],
+            )
         };
         let start = both("marble_init.bin", "ffboot.bin").unwrap();
         assert_eq!(start.card_files.len(), 2);
-        assert!(start.assets().contains_key("ffboot.bin") && start.assets().contains_key("marble_init.bin"));
+        assert!(
+            start.assets().contains_key("ffboot.bin")
+                && start.assets().contains_key("marble_init.bin")
+        );
         both("MARBLE_INIT.BIN", "FFBOOT.BIN").unwrap();
-        for (first, second) in [("marble_init.bin", "MARBLE_INIT.BIN"), ("ffboot.bin", "FFBoot.Bin")] {
+        for (first, second) in [
+            ("marble_init.bin", "MARBLE_INIT.BIN"),
+            ("ffboot.bin", "FFBoot.Bin"),
+        ] {
             let error = both(first, second).err().unwrap();
             assert!(error.contains("given twice"), "{error}");
         }
@@ -270,7 +535,9 @@ mod tests {
         std::fs::create_dir_all(&directory).unwrap();
         let path = directory.join("rom.bin");
         std::fs::write(&path, vec![0u8; ROM_SIZE]).unwrap();
-        let error = RomStart::load(&path, true, vec![], true).err().unwrap();
+        let error = RomStart::load(path.into(), true, vec![], true)
+            .err()
+            .unwrap();
         assert!(error.contains("not the captured ROM"), "{error}");
         std::fs::remove_dir_all(&directory).ok();
     }

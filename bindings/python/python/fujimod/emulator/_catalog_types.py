@@ -1034,6 +1034,7 @@ class BlockRegisterBlockFrames(TypedDict, total=False):
 
 
 class BlockRegisterBlockJob(TypedDict, total=False):
+    clear: NotRequired[HardwareRegisterIdleBits | None]
     start: Required[HardwareRegisterIdleBits]
     status: NotRequired[HardwareRegisterIdleBits | None]
     stop: NotRequired[HardwareRegisterIdleBits | None]

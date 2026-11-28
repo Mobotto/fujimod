@@ -380,8 +380,7 @@ fn block_register_layouts(
                 let job = job.as_ref().map(|job| RegisterBlockJob {
                     start: job.start.clone(),
                     status: job.status.clone(),
-                    // The catalog writes a separate clear register as a command law.
-                    clear: None,
+                    clear: job.clear.clone(),
                     stop: job.stop.clone(),
                     irq_route: first_irq(block).unwrap_or_default() as u32,
                     ticks: job.ticks,

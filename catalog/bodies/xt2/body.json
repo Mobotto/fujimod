@@ -144,15 +144,6 @@
                   "offset": 136
                 }
               ],
-              "commands": [
-                {
-                  "mask": 1,
-                  "state": 0,
-                  "status": 144,
-                  "value": 1,
-                  "word": 148
-                }
-              ],
               "job": {
                 "start": {
                   "mask": 1,
@@ -161,6 +152,10 @@
                 "status": {
                   "mask": 1,
                   "offset": 144
+                },
+                "clear": {
+                  "mask": 1,
+                  "offset": 148
                 },
                 "ticks": 144000
               },
